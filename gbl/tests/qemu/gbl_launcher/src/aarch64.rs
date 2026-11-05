@@ -15,7 +15,7 @@
 //! AArch64 specific utilities.
 
 use boot::aarch64::{current_el, ExceptionLevel};
-use core::arch::asm;
+use core::{arch::asm, convert::Infallible};
 
 /// Walks the page tables for the given virtual address range and calls the closure `f` for each
 /// block/page descriptor found. The closure is called with the descriptor pointer and the block
@@ -44,7 +44,7 @@ pub unsafe fn walk_page_table(
         }
     }
 
-    let end_va = va_start + va_size;
+    let end_va = va_start.checked_add(va_size).ok_or("Target virtual address range overflow")?;
     let mut va = va_start;
     while va < end_va {
         // Reset table_ptr to the root Level 0 page table at the start of each virtual address
@@ -88,7 +88,7 @@ pub unsafe fn walk_page_table(
                 // Check that the virtual address is aligned to the region boundary.
                 if (va & (block_size - 1)) != 0 {
                     return Err("Target memory address is not aligned on mmap boundary");
-                } else if va + block_size > end_va {
+                } else if block_size > end_va - va {
                     return Err("Target memory region extends beyond user-provided range");
                 }
                 f(desc_ptr, va..va + block_size);
@@ -146,24 +146,32 @@ pub unsafe fn mark_memory_guarded(va_start: usize, va_size: usize) -> Result<(),
     Ok(())
 }
 
-/// Enables Pointer Authentication (PAC) in hardware (`SCTLR_ELx.{EnIA, EnIB, EnDA, EnDB}`).
+/// Enables Pointer Authentication (PAC) in hardware (`SCTLR_ELx.{EnIA, EnIB, EnDA, EnDB}`) and
+/// invokes `f`.
 ///
-/// Notes: must be inlined into a function that never returns (`efi_main`), because enabling
-/// `EnIA` mid-function would cause a non-inlined function's epilogue `autiasp` to authenticate
-/// an unsigned `x30` saved before `EnIA` was enabled.
-#[inline(always)]
-pub fn enable_pac() {
+/// Enabling PAC mid-execution causes any subsequent return from a frame entered before PAC was
+/// enabled to deterministically trap in the Arm pointer-authentication exception handler
+/// (well-defined architectural behavior that is opaque to the compiler, not UB). Accepting a
+/// diverging continuation (`f: impl FnOnce() -> Infallible`) and diverging (`-> !`) statically
+/// prevents control from returning past PAC enablement without requiring an `unsafe` function
+/// signature.
+pub fn enable_pac_and_run(f: impl FnOnce() -> Infallible) -> ! {
     // EnIA (bit 31), EnIB (bit 30), EnDA (bit 27), EnDB (bit 13).
     const SCTLR_PAC_BITS: u64 = (1 << 31) | (1 << 30) | (1 << 27) | (1 << 13);
     // SAFETY:
-    // - The assembly only accesses architectural system registers (`APIAKeyLo_EL1`,
-    //   `APIAKeyHi_EL1`, and `SCTLR_EL1`/`SCTLR_EL2` after checking `current_el()`); none of the
-    //   constants used here are interpreted as raw pointers or used to access memory.
-    // - Temporary register modifications are declared via `out(reg) _`, leaving stack and memory
-    //   state untouched.
+    // - This module is `#[cfg(target_arch = "aarch64")]`-gated, and the assembly only accesses
+    //   architectural system registers (`APIAKeyLo_EL1`, `APIAKeyHi_EL1`, and
+    //   `SCTLR_EL1`/`SCTLR_EL2` after checking `current_el()`); none of the constants used here
+    //   are interpreted as raw pointers or used to access memory.
+    // - Temporary register modifications are declared via `out(reg) _`, leaving stack, flags, and
+    //   memory state untouched; default `asm!` options (neither `nomem` nor `pure`) prevent the
+    //   compiler from reordering `f()` before PAC is enabled, and `isb` synchronizes the context
+    //   change before `f()` executes.
     // - Programming `APIAKey_EL1` and setting `SCTLR_ELx.{EnIA, EnIB, EnDA, EnDB}` only enables
     //   hardware pointer authentication, which does not alter memory mappings or violate Rust's
-    //   memory safety guarantees.
+    //   memory safety guarantees; diverging into `f()` ensures normal control flow never returns
+    //   through a pre-PAC stack frame (and any PAC failure traps deterministically in hardware
+    //   rather than causing UB).
     unsafe {
         // `.arch_extension pauth` is required for the baseline `armv8-a` target to recognize
         // FEAT_PAuth system register names.
@@ -194,4 +202,5 @@ pub fn enable_pac() {
             _ => unreachable!(),
         }
     }
+    match f() {}
 }

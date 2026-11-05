@@ -64,15 +64,6 @@ pub unsafe extern "C" fn efi_main(image_handle: EfiHandle, systab_ptr: *mut EfiS
     efi_println!(entry, "Launcher started");
     semihosting::println!("Semihosting enabled.");
 
-    #[cfg(target_arch = "aarch64")]
-    {
-        let mut file =
-            semihosting::File::open(c"fdt.dtb", semihosting::OpenMode::ReadBinary).unwrap();
-        let mut fdt_buffer = alloc::vec![0u8; file.len().unwrap()];
-        let read_size = file.read(&mut fdt_buffer).unwrap();
-        efi_println!(entry, "Loaded FDT with {} bytes", read_size);
-    }
-
     let bs = entry.system_table().boot_services();
 
     static GBL_EFI_BOOT_MEMORY_MANAGED: GblEfiBootMemoryManaged<GblEfiBootMemoryImpl> =
@@ -124,6 +115,12 @@ pub unsafe extern "C" fn efi_main(image_handle: EfiHandle, systab_ptr: *mut EfiS
         semihosting::remove(c"gdb.ready").unwrap();
     }
 
+    let start_gbl = || {
+        efi_println!(entry, "Starting GBL..");
+        loaded_gbl.start().unwrap();
+        unreachable!()
+    };
+
     #[cfg(target_arch = "aarch64")]
     {
         // Mark EFI execution pages as guarded. This tests that GBL BTI setting is correct and
@@ -139,12 +136,11 @@ pub unsafe extern "C" fn efi_main(image_handle: EfiHandle, systab_ptr: *mut EfiS
         // * System is operating with a valid MMU page table set up by EDK.
         // * In the qemu test setup, nothing else is accessing the page table.
         unsafe { aarch64::mark_memory_guarded(range.start, range.len()).unwrap() };
-        aarch64::enable_pac();
+        aarch64::enable_pac_and_run(start_gbl);
     }
 
-    efi_println!(entry, "Starting GBL..");
-    loaded_gbl.start().unwrap();
-    unreachable!();
+    #[cfg(not(target_arch = "aarch64"))]
+    start_gbl();
 }
 
 #[panic_handler]
