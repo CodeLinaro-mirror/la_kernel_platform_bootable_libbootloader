@@ -16,7 +16,7 @@ use super::cstr_bytes_to_str;
 use crate::{
     android_boot::{
         avf::{build_pvmfw_data_region, BootInfo},
-        kernel::{parse_kernel_attributes, KernelAttributes},
+        kernel::KernelAttributes,
     },
     constants::PAGE_SIZE,
     device_tree::DtComponentSource,
@@ -35,7 +35,6 @@ use bootimg::{
     BootImage, VendorImageHeader,
 };
 use core::ops::Range;
-use gbl_decompress::decompress_or_copy;
 use liberror::Error;
 use safemath::SafeNum;
 use zerocopy::{IntoBytes, Ref};
@@ -545,21 +544,6 @@ pub fn get_kernel(boot: &[u8]) -> Result<&[u8], Error> {
     .ok_or(Error::InvalidInput)
 }
 
-/// Decompresses and loads kernel into `load`, which must span the kernel's `reserved_size`.
-///
-/// Returns the decompressed kernel and the kernel attributes.
-pub(super) fn kernel_load<'b>(
-    kernel: &[u8],
-    load: &'b mut [u8],
-) -> Result<(&'b [u8], KernelAttributes), Error> {
-    let sz = decompress_or_copy(kernel, load)?;
-    let attrs = parse_kernel_attributes(&load[..sz])?;
-    if attrs.reserved_size > load.len() {
-        return Err(Error::BufferTooSmall(Some(attrs.reserved_size)));
-    }
-    Ok((&load[..sz], attrs))
-}
-
 /// Loads pvmfw image into `load`, with `vmdtbo` as the VM DTBO configuration entry (empty if none
 /// is selected).
 ///
@@ -596,7 +580,6 @@ pub(super) fn ramdisk_load(ramdisks: &[&[u8]], load: &mut [u8]) -> Result<usize,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::read_test_data;
     use bootimg::defs::{boot_img_hdr_v4, BOOT_MAGIC, BOOT_MAGIC_SIZE};
 
     fn add_header<T: zerocopy::Immutable + IntoBytes>(buffer: &mut [u8], header: T) {
@@ -646,14 +629,6 @@ mod tests {
         assert_eq!(info.kernel_exact_range, PAGE_SIZE..PAGE_SIZE + kernel_size as usize);
         assert_eq!(info.kernel_range, PAGE_SIZE..PAGE_SIZE * 3);
         assert_eq!(info.ramdisk_range.start, PAGE_SIZE * 3);
-    }
-
-    #[test]
-    fn test_kernel_load_buffer_too_small() {
-        let kernel = read_test_data("android/kernel_a.img");
-        let mut load = vec![0u8; kernel.len() - 1];
-        let res = kernel_load(&kernel, &mut load);
-        assert_eq!(res.err(), Some(Error::BufferTooSmall(Some(kernel.len()))));
     }
 
     #[test]

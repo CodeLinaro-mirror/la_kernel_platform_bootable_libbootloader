@@ -25,9 +25,7 @@ a default 16MB memory via EFI allocation.
 ### Kernel Load Buffer
 
 GBL uses this buffer for placing the kernel image (after decompression) from the
-Android Boot image. This will also be the buffer GBL boots OS from. On aarch64
-and riscv64, the buffer must be at least the kernel header's `image_size`, which
-includes BSS.
+Android Boot image. This will also be the buffer GBL boots OS from.
 
 GBL queries the buffer by calling
 [GBL_EFI_BOOT_MEMORY_PROTOCOL.GetBootBuffer()][get_boot_buffer] with parameter
@@ -83,19 +81,20 @@ name. For example, before reading `"boot_a/b"` partition, GBL calls
 [GBL_EFI_BOOT_MEMORY_PROTOCOL.GetPartitionBuffer()][get_partition_buffer] with
 parameter `BaseName` set to `"boot"`.
 
-Firmware can also provide preloaded partition data in the buffer. The
-`PRELOADED` bit in the output parameter `Flag` should be set in this case. GBL
-skips reading the partition when preloaded data is available. This can be used
-for optimizing boot performance or overriding target boot images (images still
-need to pass AVB verification in locked mode).
+Firmware can also provide preloaded partition data in the buffer (see
+[GetPartitionBuffer()][get_partition_buffer] for the `PRELOADED` flag rules).
+GBL skips reading the partition when preloaded data is available. This can be
+used for optimizing boot performance or overriding target boot images (images
+still need to pass AVB verification in locked mode).
 
 If GBL has entered fastboot mode in the same session, preloaded partition data
 may be outdated since new images may have been flashed and active slot may have
 been changed. In this case, GBL calls
 [GBL_EFI_BOOT_MEMORY_PROTOCOL.SyncPartitionBuffer()][sync_partition_buffer] with
 parameter `SyncPreloaded` set to true after exiting fastboot mode and before
-querying any partition buffer. Firmware should either reload the partitions, or
-simply clear the `PRELOADED` bit to instruct GBL to read from disk by itself.
+querying any partition buffer (see
+[SyncPartitionBuffer()][sync_partition_buffer] for reload/`PRELOADED`
+semantics).
 
 After GBL finishes assembling kernel/ramdisk/FDT from partition images, and
 before fixing up FDT/bootconfig via

@@ -16,17 +16,17 @@ use crate::{fastboot::efi_gbl_fastboot_entry, ops::Ops};
 use core::convert::Infallible;
 use efi::{efi_println, EfiEntry};
 use libgbl::{
-    android_boot::{android_main, BootBuffer},
+    android_boot::{android_main, BootBuffer, LoadedKernel},
     gbl_println, GblOps, Result,
 };
 
 /// Android bootloader main entry (before booting).
 ///
-/// On success, returns a tuple of slices (ramdisk, fdt, kernel, remains).
+/// On success, returns a tuple of `(ramdisk, fdt, kernel, remains)`.
 pub fn efi_android_load<'a>(
     ops: &mut Ops,
     load: BootBuffer<'a>,
-) -> Result<(&'a [u8], &'a [u8], &'a [u8], &'a mut [u8])> {
+) -> Result<(&'a [u8], &'a [u8], LoadedKernel<'a>, &'a mut [u8])> {
     let entry = ops.efi_entry;
     gbl_println!(ops, "Try booting as Android");
     android_main(ops, load, |fb| efi_gbl_fastboot_entry(entry, fb, false))
@@ -36,7 +36,7 @@ pub fn efi_android_load<'a>(
 #[cfg_attr(feature = "efi_boot_stub", allow(unused_variables))]
 pub fn efi_android_boot(
     entry: EfiEntry,
-    kernel: &'static [u8],
+    kernel: LoadedKernel<'static>,
     ramdisk: &'static [u8],
     fdt: &'static [u8],
     remains: &'static mut [u8],
@@ -62,8 +62,10 @@ pub fn efi_android_boot(
     #[cfg(all(target_arch = "aarch64", not(feature = "efi_boot_stub")))]
     {
         let _ = efi::exit_boot_services(entry, remains)?;
+        // Pass the full reserved region (`..reserved_size`) so `jump_linux_el2_or_lower` flushes
+        // data caches by VA across trailing `.bss`/scratch pages before disabling MMU/D-cache.
         // SAFETY: We currently target at Cuttlefish emulator where images are provided valid.
-        unsafe { boot::aarch64::jump_linux_el2_or_lower(kernel, ramdisk, fdt) };
+        unsafe { boot::aarch64::jump_linux_el2_or_lower(kernel.reserved(), ramdisk, fdt) };
     }
 
     #[cfg(all(target_arch = "x86_64", not(feature = "efi_boot_stub")))]
@@ -129,7 +131,7 @@ pub fn efi_android_boot(
         // SAFETY: We currently target at Cuttlefish emulator where images are provided valid.
         Ok(unsafe {
             boot::x86::boot_linux_bzimage(
-                kernel,
+                kernel.raw(),
                 ramdisk,
                 fdt.get_property("chosen", PROP_BOOTARGS).unwrap(),
                 |e820_entries, efi_info| {
@@ -196,7 +198,7 @@ pub fn efi_android_boot(
         efi_println!(entry, "riscv boot_hart_id: {}", boot_hart_id);
         let _ = efi::exit_boot_services(entry, remains)?;
         // SAFETY: We currently target at Cuttlefish emulator where images are provided valid.
-        unsafe { boot::riscv64::jump_linux(kernel, boot_hart_id, fdt) };
+        unsafe { boot::riscv64::jump_linux(kernel.raw(), boot_hart_id, fdt) };
     }
 
     #[cfg(feature = "efi_boot_stub")]
@@ -208,7 +210,7 @@ pub fn efi_android_boot(
 
         efi_println!(entry, "Loading kernel PE/COFF image (EFI boot stub)");
 
-        if !is_efi_boot_stub(kernel) {
+        if !is_efi_boot_stub(kernel.raw()) {
             efi_println!(entry, "Unsupported PE/COFF format");
             return Err(liberror::Error::Unsupported.into());
         }
@@ -216,7 +218,7 @@ pub fn efi_android_boot(
         let bs = entry.system_table().boot_services();
 
         // SAFETY: `kernel` points to valid PE/COFF kernel image bytes.
-        let mut loaded_image = unsafe { bs.load_image(kernel)? };
+        let mut loaded_image = unsafe { bs.load_image(kernel.raw())? };
 
         // Convert FDT bootargs to UTF-16 and install into LoadOptions.
         let options: arrayvec::ArrayVec<u16, COMMAND_LINE_SIZE> =

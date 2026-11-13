@@ -23,7 +23,9 @@ use crate::{
     },
 };
 use crate::{
-    android_boot::{android_load_verify_fixup, get_boot_slot, BootBuffer, LoadedImages},
+    android_boot::{
+        android_load_verify_fixup, get_boot_slot, BootBuffer, LoadedImages, LoadedKernel,
+    },
     gbl_avb::{ops::GblAvbOps, Critical, Fdr},
     gbl_println,
     misc::{
@@ -455,7 +457,7 @@ pub enum LoadedImageInfo {
         ramdisk: usize,
         /// Size of fdt.
         fdt: usize,
-        /// Size of kernel.
+        /// Raw decompressed size of kernel.
         kernel: usize,
     },
     /// Fuchsia loaded images.
@@ -475,17 +477,13 @@ pub enum LoadedImageInfo {
 pub fn split_loaded_android<'a>(
     info: LoadedImageInfo,
     mut boot_buffer: BootBuffer<'a>,
-) -> Option<(&'a [u8], &'a [u8], &'a [u8], &'a mut [u8])> {
+) -> Option<(&'a [u8], &'a [u8], LoadedKernel<'a>, &'a mut [u8])> {
     let LoadedImageInfo::Android { ramdisk, fdt, kernel } = info else {
         return None;
     };
     let unused = boot_buffer.boot_items().split_unused();
-    Some((
-        &boot_buffer.ramdisk[..ramdisk],
-        &boot_buffer.fdt[..fdt],
-        &boot_buffer.kernel[..kernel],
-        unused,
-    ))
+    let kernel = LoadedKernel::new(boot_buffer.kernel, kernel).ok()?;
+    Some((&boot_buffer.ramdisk[..ramdisk], &boot_buffer.fdt[..fdt], kernel, unused))
 }
 
 /// Contains result data returned by GBL Fastboot.
@@ -1753,7 +1751,7 @@ where
         self.result.loaded_image_info = LoadedImageInfo::Android {
             ramdisk: ramdisk.len(),
             fdt: fdt.len(),
-            kernel: kernel.len(),
+            kernel: kernel.attributes().raw_size,
         };
         resp.send_formatted_info(|f| match slot {
             Some(s) => write!(f, "Boot image as Android slot {}", s.suffix.as_char()).unwrap(),
@@ -2244,7 +2242,7 @@ where
         let data = match data_type {
             StageDataType::LoadedRamdisk => self.state.get_load_result()?.ramdisk,
             StageDataType::LoadedFdt => self.state.get_load_result()?.fdt,
-            StageDataType::LoadedKernel => self.state.get_load_result()?.kernel,
+            StageDataType::LoadedKernel => self.state.get_load_result()?.kernel.raw(),
             StageDataType::Trace => {
                 self.state.gbl_trace =
                     self.state.gbl_trace.take().or(trace::gbl_trace_take_buffer());
@@ -7456,7 +7454,7 @@ pub(crate) mod test {
         idx: u8,
         suffix: char,
         boot_buffer: &mut TestBootBuffer,
-    ) -> (&[u8], &[u8], &[u8], &mut [u8]) {
+    ) -> (&[u8], &[u8], LoadedKernel<'_>, &mut [u8]) {
         let mut storage = FakeGblOpsStorage::default();
         let vbmeta = CString::new(format!("vbmeta_{suffix}")).unwrap();
         let vbmeta_img = read_test_data(format!("android/vbmeta_v2_{suffix}.img"));
@@ -7501,14 +7499,14 @@ pub(crate) mod test {
     fn test_fastboot_boot_slot_a() {
         let mut boot_buffer = TestBootBuffer::new();
         let (ramdisk, _, kernel, _) = test_fastboot_boot_slot(0, 'a', &mut boot_buffer);
-        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel);
+        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel.raw());
     }
 
     #[test]
     fn test_fastboot_boot_slot_b() {
         let mut boot_buffer = TestBootBuffer::new();
         let (ramdisk, _, kernel, _) = test_fastboot_boot_slot(1, 'b', &mut boot_buffer);
-        checks_loaded_v2_slot_b_unlocked_mode(ramdisk, kernel);
+        checks_loaded_v2_slot_b_unlocked_mode(ramdisk, kernel.raw());
     }
 
     #[test]
@@ -7581,7 +7579,7 @@ pub(crate) mod test {
 
         let (ramdisk, _, kernel, _) =
             split_loaded_android(res.loaded_image_info, boot_buffer.get()).unwrap();
-        assert_eq!(kernel, read_test_data("android/kernel_a.img"));
+        assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
         assert!(ramdisk.starts_with(
             &[
                 read_test_data("android/vendor_ramdisk_a.img"),
