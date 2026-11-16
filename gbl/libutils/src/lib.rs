@@ -16,7 +16,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
-use core::{arch::asm, cmp::min, str::from_utf8};
+use core::{arch::asm, cmp::min, mem::MaybeUninit, str::from_utf8};
 
 /// Generic constants and associated helper functions and macros.
 pub mod constants;
@@ -181,12 +181,53 @@ parsable_int!(u32);
 parsable_int!(u64);
 parsable_int!(usize);
 
+/// Zero-initializes a potentially uninitialized byte slice and returns it as `&mut [u8]`.
+///
+/// ```
+/// use core::mem::MaybeUninit;
+/// use libutils::zero_init_slice;
+///
+/// let mut raw = [MaybeUninit::<u8>::uninit(); 4];
+/// let buf = zero_init_slice(&mut raw);
+/// assert_eq!(buf, &[0, 0, 0, 0]);
+/// ```
+pub fn zero_init_slice(buf: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+    buf.fill(MaybeUninit::new(0));
+    // SAFETY: `fill` initialized every element of `buf` to `0u8`, and no intervening operation
+    // de-initializes any element.
+    unsafe { buf.assume_init_mut() }
+}
+
 #[cfg(test)]
 mod test {
+    use super::zero_init_slice;
+    use core::mem::MaybeUninit;
+
     #[test]
     fn test_formatted_bytes() {
         let mut bytes = [0u8; 4];
         assert_eq!(snprintf!(bytes, "abcde"), "abcd");
         assert_eq!(&bytes, b"abcd");
+    }
+
+    #[test]
+    fn test_zero_init_slice_empty() {
+        let mut raw: [MaybeUninit<u8>; 0] = [];
+        assert_eq!(zero_init_slice(&mut raw), &[]);
+    }
+
+    #[test]
+    fn test_zero_init_slice_uninit() {
+        let mut raw = [MaybeUninit::<u8>::uninit(); 16];
+        let slice = zero_init_slice(&mut raw);
+        assert_eq!(slice, &[0u8; 16]);
+        slice[0] = 0x5A;
+        assert_eq!(slice[0], 0x5A);
+    }
+
+    #[test]
+    fn test_zero_init_slice_overwrites_nonzero() {
+        let mut raw = [MaybeUninit::new(0xAA); 8];
+        assert_eq!(zero_init_slice(&mut raw), &[0u8; 8]);
     }
 }
