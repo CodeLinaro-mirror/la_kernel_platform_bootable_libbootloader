@@ -1709,7 +1709,8 @@ mod test {
         EfiTpl, GblEfiDebugErrorTag, GblEfiDebugProtocol, EFI_MEMORY_TYPE_LOADER_CODE,
         EFI_MEMORY_TYPE_LOADER_DATA, EFI_STATUS_BUFFER_TOO_SMALL, EFI_STATUS_DEVICE_ERROR,
         EFI_STATUS_INVALID_PARAMETER, EFI_STATUS_NOT_FOUND, EFI_STATUS_NOT_READY,
-        EFI_STATUS_SUCCESS, EFI_STATUS_UNSUPPORTED, GBL_EFI_DEBUG_ERROR_TAG_ASSERTION_ERROR,
+        EFI_STATUS_SUCCESS, EFI_STATUS_UNSUPPORTED, EFI_TPL_APPLICATION,
+        GBL_EFI_DEBUG_ERROR_TAG_ASSERTION_ERROR,
     };
     use std::{
         cell::RefCell,
@@ -1754,6 +1755,7 @@ mod test {
         pub open_protocol_trace: OpenProtocolTrace,
         pub reset_trace: ResetTrace,
         pub set_watchdog_timer_trace: SetWatchdogTimerTrace,
+        pub tpl_trace: TplTrace,
     }
 
     // Declares a global instance of EfiCallTraces.
@@ -2065,13 +2067,17 @@ mod test {
         pub inputs: VecDeque<(u32, EfiTpl, EfiEventNotify, *mut core::ffi::c_void)>,
         // Output an EfiEvent.
         pub outputs: VecDeque<EfiEvent>,
+        // Optional queued statuses; defaults to `EFI_STATUS_SUCCESS` when empty.
+        pub statuses: VecDeque<EfiStatus>,
     }
 
     /// Mock of the `EFI_BOOT_SERVICE.CreateEvent` C API in test environment.
     ///
     /// # Safety
     ///
-    ///   Caller should guarantee that `event` points to valid memory location.
+    /// The caller must ensure that `event` is non-null, properly aligned for [`EfiEvent`], valid
+    /// for writes of one [`EfiEvent`], and exclusively accessible (unaliased) for the duration of
+    /// this call.
     unsafe extern "efiapi" fn create_event(
         type_: u32,
         notify_tpl: EfiTpl,
@@ -2082,9 +2088,15 @@ mod test {
         EFI_CALL_TRACES.with(|traces| {
             let trace = &mut traces.borrow_mut().create_event_trace;
             trace.inputs.push_back((type_, notify_tpl, notify_fn, notify_ctx));
-            // SAFETY: function safety docs require valid `event`.
-            unsafe { *event = trace.outputs.pop_front().unwrap() };
-            EFI_STATUS_SUCCESS
+            let status = trace.statuses.pop_front().unwrap_or(EFI_STATUS_SUCCESS);
+            if status == EFI_STATUS_SUCCESS {
+                // SAFETY:
+                // * Contract (raw pointer write `*event`): `event` must be non-null, aligned for
+                //   `EfiEvent`, valid for writes of one `EfiEvent`, and unaliased for the write.
+                // * Evidence: Discharged by this function's `# Safety` precondition.
+                unsafe { *event = trace.outputs.pop_front().unwrap() };
+            }
+            status
         })
     }
 
@@ -2093,6 +2105,8 @@ mod test {
     pub struct CloseEventTrace {
         // Capture `event`
         pub inputs: VecDeque<EfiEvent>,
+        // Optional queued statuses; defaults to `EFI_STATUS_SUCCESS` when empty.
+        pub outputs: VecDeque<EfiStatus>,
     }
 
     /// Mock of the `EFI_BOOT_SERVICE.CloseEvent` C API in test environment.
@@ -2100,7 +2114,44 @@ mod test {
         EFI_CALL_TRACES.with(|traces| {
             let trace = &mut traces.borrow_mut().close_event_trace;
             trace.inputs.push_back(event);
-            EFI_STATUS_SUCCESS
+            trace.outputs.pop_front().unwrap_or(EFI_STATUS_SUCCESS)
+        })
+    }
+
+    /// `EFI_BOOT_SERVICE.RaiseTPL()` / `RestoreTPL()` test trace.
+    #[derive(Default)]
+    pub struct TplTrace {
+        // Stack of active TPL levels (`EFI_TPL_APPLICATION` when empty).
+        pub tpl_stack: Vec<EfiTpl>,
+        // Recorded `(new_tpl, prev_tpl)` pairs passed to `RaiseTPL`.
+        pub raises: VecDeque<(EfiTpl, EfiTpl)>,
+        // Recorded `old_tpl` values passed to `RestoreTPL`.
+        pub restores: VecDeque<EfiTpl>,
+    }
+
+    /// Mock of the `EFI_BOOT_SERVICE.RaiseTPL` C API in test environment.
+    extern "efiapi" fn raise_tpl(new_tpl: EfiTpl) -> EfiTpl {
+        EFI_CALL_TRACES.with(|traces| {
+            let trace = &mut traces.borrow_mut().tpl_trace;
+            let prev = trace.tpl_stack.last().copied().unwrap_or(EFI_TPL_APPLICATION);
+            assert!(new_tpl >= prev, "RaiseTPL cannot lower TPL from {prev} to {new_tpl}");
+            trace.tpl_stack.push(new_tpl);
+            trace.raises.push_back((new_tpl, prev));
+            prev
+        })
+    }
+
+    /// Mock of the `EFI_BOOT_SERVICE.RestoreTPL` C API in test environment.
+    extern "efiapi" fn restore_tpl(old_tpl: EfiTpl) {
+        EFI_CALL_TRACES.with(|traces| {
+            let trace = &mut traces.borrow_mut().tpl_trace;
+            let popped = trace.tpl_stack.pop().expect("RestoreTPL without matching RaiseTPL");
+            let expected = trace.tpl_stack.last().copied().unwrap_or(EFI_TPL_APPLICATION);
+            assert!(
+                old_tpl <= popped && old_tpl == expected,
+                "RestoreTPL({old_tpl}) does not match expected previous TPL {expected} (popped {popped})"
+            );
+            trace.restores.push_back(old_tpl);
         })
     }
 
@@ -2227,6 +2278,8 @@ mod test {
             create_event: Some(create_event),
             close_event: Some(close_event),
             check_event: Some(check_event),
+            raise_tpl: Some(raise_tpl),
+            restore_tpl: Some(restore_tpl),
             set_watchdog_timer: Some(set_watchdog_timer),
             ..Default::default()
         };
