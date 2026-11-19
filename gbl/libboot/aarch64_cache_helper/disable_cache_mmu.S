@@ -19,7 +19,7 @@
 .global disable_cache_mmu_and_jump
 
 /* ---------------------------------------------------------------
- * Disable cache, MMU and jump to the given address with arguments
+ * Disable cache, MMU, PAC and jump to the given address with arguments
  *
  * x0 - x3: Arguments for the target jump address.
  * x4: The jump address.
@@ -46,6 +46,10 @@ asm_disable_cache_mmu_el1:
     bic x5, x5, #SCTLR_M_BIT
     bic x5, x5, #SCTLR_C_BIT
     bic x5, x5, #SCTLR_I_BIT
+    bic x5, x5, #SCTLR_EnIA_BIT
+    bic x5, x5, #SCTLR_EnIB_BIT
+    bic x5, x5, #SCTLR_EnDA_BIT
+    bic x5, x5, #SCTLR_EnDB_BIT
     msr sctlr_el1, x5
     tlbi vmalle1is
     b asm_finish
@@ -55,6 +59,10 @@ asm_disable_cache_mmu_el2:
     bic x5, x5, #SCTLR_M_BIT
     bic x5, x5, #SCTLR_C_BIT
     bic x5, x5, #SCTLR_I_BIT
+    bic x5, x5, #SCTLR_EnIA_BIT
+    bic x5, x5, #SCTLR_EnIB_BIT
+    bic x5, x5, #SCTLR_EnDA_BIT
+    bic x5, x5, #SCTLR_EnDB_BIT
     msr sctlr_el2, x5
     tlbi alle2
 
