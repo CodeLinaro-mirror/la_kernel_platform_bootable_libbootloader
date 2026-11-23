@@ -1278,7 +1278,7 @@ impl Drop for Event<'_, '_> {
 
 /// Event notify function entry for EFI events.
 ///
-/// Safety:
+/// # Safety
 ///
 ///   `ctx` must point to a `EventNotify` type object.
 ///   `ctx` must live longer than the event.
@@ -1493,7 +1493,7 @@ pub enum LocatedHandles<'a> {
 }
 
 impl<'a> LocatedHandles<'a> {
-    /// SAFETY:
+    /// # Safety
     /// * `handles` is a non-null dynamically allocated pointer to `len` EfiHandles.
     /// * No other code has access to `handles` after the call.
     pub(crate) unsafe fn new_allocated(
@@ -2177,10 +2177,16 @@ mod test {
         }
     }
 
-    /// # SAFETY:
+    /// Mock of `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL.OutputString` in the test environment.
     ///
-    /// * Caller should guarantee that `str` is a valid, null-terminated,
-    ///   UTF-16 encoded string.
+    /// # Safety
+    ///
+    /// The caller must ensure that if `str` is non-null and aligned for `u16`:
+    /// * `str` points to a NUL-terminated (`0x0000`) sequence of initialized `u16` code units
+    ///   within a single live allocation whose total byte length (including the terminating
+    ///   `0x0000`) does not exceed `isize::MAX as usize`.
+    /// * The `u16` sequence is valid for reads and is not mutated or mutably aliased for the
+    ///   duration of this call.
     unsafe extern "efiapi" fn output_string(
         _proto: *mut EfiSimpleTextOutputProtocol,
         str: *mut u16,
@@ -3222,7 +3228,7 @@ mod test {
             static PANICS_CAUGHT:AtomicU64 = const { AtomicU64::new(0) };
         }
 
-        unsafe extern "efiapi" fn fatal_error(
+        extern "efiapi" fn fatal_error(
             _: *mut GblEfiDebugProtocol,
             _: *const std::ffi::c_void,
             _: GblEfiDebugErrorTag,

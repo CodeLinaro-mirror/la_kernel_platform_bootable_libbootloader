@@ -353,7 +353,22 @@ mod test {
         NAMES_AND_FLAGS.set(names_and_flags.to_vec());
         RETURN_VALUE.set(return_value);
 
-        /// UEFI protocol backend implementation.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ReadPartitionAttributes` backend implementation.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `num_partitions` is non-null, aligned for `usize`, and valid for exclusive reads and
+        ///   writes of one initialized `usize`.
+        /// * `partitions` is non-null, aligned for [`GblEfiAvbPartitionAttributes`], disjoint from
+        ///   `num_partitions`, and points to `*num_partitions` consecutive initialized
+        ///   [`GblEfiAvbPartitionAttributes`] elements within a single live allocation
+        ///   (byte length `*num_partitions * size_of::<GblEfiAvbPartitionAttributes>()` at most
+        ///   `isize::MAX as usize`), valid for exclusive reads and writes.
+        /// * For each element `partition` in `0..*num_partitions`, `partition.base_name` is
+        ///   non-null and valid for exclusive writes of `partition.base_name_len` bytes within a
+        ///   single live allocation disjoint from `num_partitions`, `partitions`, and every other
+        ///   partition's `base_name` buffer.
         unsafe extern "efiapi" fn read_partition_attributes(
             _: *mut GblEfiAvbProtocol,
             num_partitions: *mut usize,
@@ -588,7 +603,13 @@ mod test {
 
     #[test]
     fn read_device_status_returns_unlocked() {
-        /// C callback implementation that sets the flags for unlocked status.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ReadDeviceStatus` callback setting `UNLOCKED` status.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `flags_ptr` is non-null, aligned for
+        /// [`GblEfiAvbDeviceStatus`], and valid for exclusive writes of one
+        /// [`GblEfiAvbDeviceStatus`] for the duration of this call.
         unsafe extern "efiapi" fn c_return_unlocked_and_ok(
             _: *mut GblEfiAvbProtocol,
             flags_ptr: *mut GblEfiAvbDeviceStatus,
@@ -611,8 +632,8 @@ mod test {
 
     #[test]
     fn read_device_status_error_handled() {
-        /// C callback implementation that returns an error.
-        unsafe extern "efiapi" fn c_return_error(
+        // C callback implementation that returns an error.
+        extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             _: *mut GblEfiAvbDeviceStatus,
         ) -> EfiStatus {
@@ -633,7 +654,18 @@ mod test {
         const EXPECTED_STATUS: GblEfiAvbKeyValidationStatus =
             efi_types::GBL_EFI_AVB_KEY_VALIDATION_STATUS_VALID_CUSTOM_KEY;
 
-        // C callback implementation that returns an error
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ValidateVbmetaPublicKey` callback returning
+        /// `VALID_CUSTOM_KEY`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `public_key_ptr` is non-null and points to `public_key_len` (`<= isize::MAX as usize`)
+        ///   consecutive initialized `u8` bytes within a single live allocation, valid for reads
+        ///   without conflicting mutation.
+        /// * `validation_status_ptr` is non-null, aligned for [`GblEfiAvbKeyValidationStatus`],
+        ///   disjoint from the `public_key_ptr` buffer, and valid for exclusive writes of one
+        ///   [`GblEfiAvbKeyValidationStatus`].
         unsafe extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             public_key_len: usize,
@@ -673,7 +705,7 @@ mod test {
     #[test]
     fn validate_vbmeta_public_key_error_handled() {
         // C callback implementation that returns an error
-        unsafe extern "efiapi" fn c_return_error(
+        extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             _public_key_len: usize,
             _public_key_ptr: *const u8,
@@ -698,7 +730,14 @@ mod test {
     fn handle_verification_result_data_provided() {
         const COLOR: GblEfiAvbBootColorFlags = GBL_EFI_AVB_BOOT_COLOR_RED;
 
-        // C callback implementation that returns success.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.HandleVerificationResult` callback checking `color_flags`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `result` is non-null, aligned for
+        /// [`GblEfiAvbVerificationResult`], and valid for reads of one initialized
+        /// [`GblEfiAvbVerificationResult`] without conflicting mutation for the duration of this
+        /// call.
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvbProtocol,
             result: *const GblEfiAvbVerificationResult,
@@ -725,7 +764,7 @@ mod test {
     #[test]
     fn handle_verification_result_error() {
         // C callback implementation that returns an error.
-        unsafe extern "efiapi" fn c_return_error(
+        extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             _: *const GblEfiAvbVerificationResult,
         ) -> EfiStatus {
@@ -749,11 +788,13 @@ mod test {
         const EXPECTED_INDEX_LOCATION: usize = 1;
         const EXPECTED_ROLLBACK_INDEX: u64 = 42;
 
-        /// C callback implementation that sets rollback_index to EXPECTED_ROLLBACK_INDEX.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ReadRollbackIndex` callback returning
+        /// `EXPECTED_ROLLBACK_INDEX`.
         ///
-        /// # Safety:
-        /// Caller must guaranteed that `rollback_index_ptr` points to a valid u64 variable
-        /// available for write.
+        /// # Safety
+        ///
+        /// The caller must ensure that `rollback_index_ptr` is non-null, aligned for `u64`, and
+        /// valid for exclusive writes of one `u64` for the duration of this call.
         unsafe extern "efiapi" fn c_return_value(
             _: *mut GblEfiAvbProtocol,
             index_location: usize,
@@ -780,8 +821,8 @@ mod test {
 
     #[test]
     fn read_rollback_index_error_handled() {
-        /// C callback implementation that returns an error.
-        unsafe extern "efiapi" fn c_return_error(
+        // C callback implementation that returns an error.
+        extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             _: usize,
             _: *mut u64,
@@ -802,8 +843,8 @@ mod test {
         const EXPECTED_INDEX_LOCATION: usize = 1;
         const EXPECTED_ROLLBACK_INDEX: u64 = 42;
 
-        /// C callback implementation that checks the passed parameters and returns success.
-        unsafe extern "efiapi" fn c_return_success(
+        // C callback implementation that checks the passed parameters and returns success.
+        extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvbProtocol,
             index_location: usize,
             rollback_index: u64,
@@ -827,8 +868,8 @@ mod test {
 
     #[test]
     fn write_rollback_index_error_handled() {
-        /// C callback implementation that returns an error.
-        unsafe extern "efiapi" fn c_return_error(
+        // C callback implementation that returns an error.
+        extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             _: usize,
             _: u64,
@@ -849,14 +890,20 @@ mod test {
         const EXPECTED_NAME: &CStr = c"test_key";
         const EXPECTED_VALUE: &[u8] = b"test_value";
 
-        /// C callback implementation.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ReadPersistentValue` callback writing `EXPECTED_VALUE`.
         ///
-        /// # Safety:
-        /// * Caller must guaranteed that `name` points to a valid null-terminated string.
-        /// * Caller must guaranteed that `value_size` points to a valid usize available to write
-        ///   value buffer.
-        /// * Caller must guaranteed that `value` points to non-null `value_size` sized bytes
-        ///   buffer.
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `name` is non-null and points to a NUL-terminated C string of initialized bytes within
+        ///   a single live allocation (total byte length including NUL `<= isize::MAX`), valid for
+        ///   reads without conflicting mutation.
+        /// * `value_size` is non-null, aligned for `usize`, disjoint from `name` and `value`, and
+        ///   valid for reads of one initialized `usize`.
+        /// * If `*value_size > 0`, `value` is non-null and points to `*value_size`
+        ///   (`<= isize::MAX as usize`) consecutive initialized `u8` bytes within a single live
+        ///   allocation (disjoint from `name` and `value_size`), valid for exclusive reads and
+        ///   writes.
         unsafe extern "efiapi" fn c_read_persistent_value_success(
             _: *mut GblEfiAvbProtocol,
             name: *const u8,
@@ -904,11 +951,12 @@ mod test {
     fn read_persistent_value_buffer_too_small() {
         const EXPECTED_BUFFER_SIZE: usize = 12;
 
-        /// C callback implementation.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ReadPersistentValue` callback reporting buffer too small.
         ///
-        /// # Safety:
-        /// * Caller must guaranteed that `value_size` points to a valid usize available to write
-        ///   value buffer.
+        /// # Safety
+        ///
+        /// The caller must ensure that `value_size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_read_persistent_value_buffer_too_small(
             _: *mut GblEfiAvbProtocol,
             _: *const u8,
@@ -942,11 +990,17 @@ mod test {
         const EXPECTED_NAME: &CStr = c"test_key";
         const EXPECTED_VALUE: &[u8] = b"test_value";
 
-        /// C callback implementation.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.WritePersistentValue` callback verifying written bytes.
         ///
-        /// # Safety:
-        /// * Caller must guarantee that `name` points to a valid null-terminated string.
-        /// * Caller must guarantee that `value` points to a valid `value_size` sized bytes buffer.
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `name` is non-null and points to a NUL-terminated C string of initialized bytes within
+        ///   a single live allocation (total byte length including NUL `<= isize::MAX`), valid for
+        ///   reads without conflicting mutation.
+        /// * If `value_size > 0`, `value` is non-null and points to `value_size`
+        ///   (`<= isize::MAX as usize`) consecutive initialized `u8` bytes within a single live
+        ///   allocation, valid for reads without conflicting mutation.
         unsafe extern "efiapi" fn c_write_persistent_value_success(
             _: *mut GblEfiAvbProtocol,
             name: *const u8,
@@ -986,10 +1040,14 @@ mod test {
     fn write_persistent_value_delete() {
         const EXPECTED_NAME: &CStr = c"test_key";
 
-        /// C callback implementation for deleting a persistent value.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.WritePersistentValue` callback verifying deletion (`NULL`).
         ///
-        /// # Safety:
-        /// * Caller must guarantee that `name` points to a valid null-terminated string.
+        /// # Safety
+        ///
+        /// The caller must ensure that `name` is non-null and points to a NUL-terminated C string
+        /// of initialized bytes within a single live allocation (total byte length including NUL
+        /// `<= isize::MAX`), valid for reads without conflicting mutation for the duration of this
+        /// call.
         unsafe extern "efiapi" fn c_write_persistent_value_delete(
             _: *mut GblEfiAvbProtocol,
             name: *const u8,
@@ -1023,10 +1081,14 @@ mod test {
         const EXPECTED_NAME: &CStr = c"test_key";
         const EXPECTED_VALUE: &[u8] = b"test_value";
 
-        /// C callback implementation that returns an error.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.WritePersistentValue` callback returning an error.
         ///
-        /// # Safety:
-        /// * Caller must guarantee that `name` points to a valid null-terminated string.
+        /// # Safety
+        ///
+        /// The caller must ensure that `name` is non-null and points to a NUL-terminated C string
+        /// of initialized bytes within a single live allocation (total byte length including NUL
+        /// `<= isize::MAX`), valid for reads without conflicting mutation for the duration of this
+        /// call.
         unsafe extern "efiapi" fn c_write_persistent_value_error(
             _: *mut GblEfiAvbProtocol,
             name: *const u8,
@@ -1058,8 +1120,8 @@ mod test {
 
     #[test]
     fn factory_data_reset_success() {
-        /// C callback implementation that returns success.
-        unsafe extern "efiapi" fn c_return_success(_: *mut GblEfiAvbProtocol) -> EfiStatus {
+        // C callback implementation that returns success.
+        extern "efiapi" fn c_return_success(_: *mut GblEfiAvbProtocol) -> EfiStatus {
             EFI_STATUS_SUCCESS
         }
 
@@ -1073,8 +1135,8 @@ mod test {
 
     #[test]
     fn factory_data_reset_error() {
-        /// C callback implementation that returns success.
-        unsafe extern "efiapi" fn c_return_error(_: *mut GblEfiAvbProtocol) -> EfiStatus {
+        // C callback implementation that returns an error.
+        extern "efiapi" fn c_return_error(_: *mut GblEfiAvbProtocol) -> EfiStatus {
             EFI_STATUS_ACCESS_DENIED
         }
 

@@ -169,7 +169,12 @@ mod test {
 
     #[test]
     fn fixup_bootconfig_no_op() {
-        // No-op C callback implementation.
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.FixupBootconfig` callback writing zero bytes.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `fixup_size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
@@ -205,7 +210,19 @@ mod test {
         const EXPECTED_LEN: usize = 4;
         const EXPECTED_FIXUP: &[u8] = b"e=f\n";
 
-        // C callback implementation to add "e=f" to the given bootconfig.
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.FixupBootconfig` callback appending `e=f\n`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `bootconfig` is non-null and points to `bootconfig_size` (`<= isize::MAX as usize`)
+        ///   consecutive initialized `u8` bytes within a single live allocation, valid for reads
+        ///   without conflicting mutation.
+        /// * `fixup_size` is non-null, aligned for `usize`, disjoint from `bootconfig` and `fixup`,
+        ///   and valid for exclusive reads and writes of one initialized `usize`.
+        /// * `fixup` is non-null and points to at least `EXPECTED_FIXUP.len()` consecutive
+        ///   initialized `u8` bytes within a single live allocation (disjoint from `bootconfig` and
+        ///   `fixup_size`), valid for exclusive reads and writes.
         unsafe extern "efiapi" fn c_add_ef(
             _: *mut GblEfiOsConfigurationProtocol,
             bootconfig_size: usize,
@@ -250,7 +267,7 @@ mod test {
     #[test]
     fn fixup_bootconfig_error() {
         // C callback implementation to return an error.
-        unsafe extern "efiapi" fn c_error(
+        extern "efiapi" fn c_error(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
             _: *const u8,
@@ -277,7 +294,13 @@ mod test {
     #[test]
     fn fixup_bootconfig_fixup_buffer_too_small() {
         const EXPECTED_REQUESTED_FIXUP_SIZE: usize = 256;
-        // C callback implementation to return an error.
+
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.FixupBootconfig` reporting buffer too small.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `fixup_size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_error(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
@@ -312,7 +335,19 @@ mod test {
         const EXPECTED_COMMANDLINE: &CStr = c"a=b c";
         const EXPECTED_FIXUP: &[u8] = b"d=e";
 
-        // C callback implementation to add "d=e" to the given command line.
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.FixupKernelCommandline` appending `d=e`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `commandline` is non-null and points to a NUL-terminated C string of initialized bytes
+        ///   within a single live allocation (total byte length including NUL `<= isize::MAX`),
+        ///   valid for reads without conflicting mutation.
+        /// * `fixup_size` is non-null, aligned for `usize`, disjoint from `commandline` and
+        ///   `fixup`, and valid for exclusive reads and writes of one initialized `usize`.
+        /// * `fixup` is non-null and points to at least `EXPECTED_FIXUP.len()` consecutive
+        ///   initialized `u8` bytes within a single live allocation (disjoint from `commandline`
+        ///   and `fixup_size`), valid for exclusive reads and writes.
         unsafe extern "efiapi" fn c_add_de(
             _: *mut GblEfiOsConfigurationProtocol,
             commandline_size: usize,
@@ -359,7 +394,7 @@ mod test {
     #[test]
     fn fixup_kernel_commandline_error() {
         // C callback implementation to return an error.
-        unsafe extern "efiapi" fn c_error(
+        extern "efiapi" fn c_error(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
             _: *const u8,
@@ -388,7 +423,14 @@ mod test {
     #[test]
     fn fixup_kernel_commandline_fixup_buffer_too_small() {
         const EXPECTED_REQUESTED_FIXUP_SIZE: usize = 256;
-        // C callback implementation to return an error.
+
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.FixupKernelCommandline` reporting buffer too
+        /// small.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `fixup_size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_error(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
@@ -423,7 +465,7 @@ mod test {
     #[test]
     fn fixup_kernel_commandline_revision_1_0() {
         // C callback implementation that must not be called.
-        unsafe extern "efiapi" fn c_unreachable(
+        extern "efiapi" fn c_unreachable(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
             _: *const u8,
@@ -451,7 +493,15 @@ mod test {
 
     #[test]
     fn select_device_trees_selected() {
-        // C callback implementation to select first component.
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.SelectDeviceTrees` selecting the first entry.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `device_trees` is non-null, aligned for
+        /// [`GblEfiVerifiedDeviceTree`], and valid for exclusive reads and writes of `num`
+        /// consecutive initialized [`GblEfiVerifiedDeviceTree`] elements within a single live
+        /// allocation (`num * size_of::<GblEfiVerifiedDeviceTree>() <= isize::MAX as usize`) for
+        /// the duration of this call.
         unsafe extern "efiapi" fn c_select_first(
             _: *mut GblEfiOsConfigurationProtocol,
             num: usize,
@@ -486,7 +536,17 @@ mod test {
         const FIT_BUFFER: &[u8] = &[0x00, 0x01, 0x02, 0x03];
         const EXPECTED_SELECTED_CONFIGURATION_OFFSET: usize = 0x20;
 
-        // C callback implementation to select fixed configuration.
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.SelectFitConfiguration` returning a fixed
+        /// offset.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * If `fit` is non-null, `fit` points to `fit_size` (`<= isize::MAX as usize`)
+        ///   consecutive initialized `u8` bytes within a single live allocation, valid for reads
+        ///   without conflicting mutation.
+        /// * `selected_configuration_offset` is non-null, aligned for `usize`, disjoint from `fit`,
+        ///   and valid for exclusive writes of one `usize`.
         unsafe extern "efiapi" fn c_select_fixed_configuration(
             _: *mut GblEfiOsConfigurationProtocol,
             fit_size: usize,
@@ -533,7 +593,7 @@ mod test {
         const FIT_BUFFER: &[u8] = &[0x00, 0x01, 0x02, 0x03];
 
         // C callback implementation to return an error.
-        unsafe extern "efiapi" fn c_select_fit_unsupported(
+        extern "efiapi" fn c_select_fit_unsupported(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
             _: *const u8,

@@ -100,6 +100,12 @@ mod test {
 
     #[test]
     fn read_vendor_dice_handover_no_op() {
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadVendorDiceHandover` callback writing zero bytes.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
@@ -128,6 +134,16 @@ mod test {
     fn read_vendor_dice_handover_provided() {
         const EXPECTED_HANDOVER: &[u8] = b"handover";
 
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadVendorDiceHandover` callback populating handover bytes.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `size` is non-null, aligned for `usize`, and valid for exclusive reads and writes of
+        ///   one initialized `usize`.
+        /// * `handover` is non-null and points to at least `EXPECTED_HANDOVER.len()` consecutive
+        ///   initialized `u8` bytes within a single live allocation (disjoint from `size`), valid
+        ///   for exclusive reads and writes.
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
@@ -162,7 +178,7 @@ mod test {
 
     #[test]
     fn read_vendor_dice_handover_error() {
-        unsafe extern "efiapi" fn c_error(
+        extern "efiapi" fn c_error(
             _: *mut GblEfiAvfProtocol,
             _: *mut usize,
             _: *mut u8,
@@ -187,6 +203,12 @@ mod test {
     fn read_vendor_dice_handover_buffer_too_small() {
         const EXPECTED_REQUIRED_SIZE: usize = 256;
 
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadVendorDiceHandover` callback reporting buffer too small.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_buffer_too_small(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
@@ -217,6 +239,12 @@ mod test {
 
     #[test]
     fn read_secretkeeper_public_key_no_op() {
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadSecretkeeperPublicKey` callback writing zero bytes.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
@@ -243,6 +271,16 @@ mod test {
     fn read_secretkeeper_public_key_provided() {
         const EXPECTED_KEY: &[u8] = b"publickey";
 
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadSecretkeeperPublicKey` callback populating key bytes.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `size` is non-null, aligned for `usize`, and valid for exclusive reads and writes of
+        ///   one initialized `usize`.
+        /// * `key` is non-null and points to at least `EXPECTED_KEY.len()` consecutive initialized
+        ///   `u8` bytes within a single live allocation (disjoint from `size`), valid for exclusive
+        ///   reads and writes.
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
@@ -277,7 +315,7 @@ mod test {
 
     #[test]
     fn read_secretkeeper_public_key_error() {
-        unsafe extern "efiapi" fn c_error(
+        extern "efiapi" fn c_error(
             _: *mut GblEfiAvfProtocol,
             _: *mut usize,
             _: *mut u8,
@@ -301,6 +339,13 @@ mod test {
     fn read_secretkeeper_public_key_buffer_too_small() {
         const EXPECTED_REQUIRED_SIZE: usize = 256;
 
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadSecretkeeperPublicKey` callback reporting buffer too
+        /// small.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_buffer_too_small(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,

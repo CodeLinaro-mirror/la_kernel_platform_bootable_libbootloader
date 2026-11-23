@@ -61,7 +61,7 @@ impl<SBP: ServiceBindingProtocolInfo> Protocol<'_, SBP> {
 
     /// Destroys the child handle.
     ///
-    /// SAFETY:
+    /// # Safety
     ///
     /// * It is the caller's responsibility to verify that `handle` was created
     ///   by a call to `self.create_child`.

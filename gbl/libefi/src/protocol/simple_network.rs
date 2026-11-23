@@ -240,6 +240,18 @@ mod test {
         const PAYLOAD: [u8; 6] = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02];
         const PROTOCOL: u16 = 0x86dd;
 
+        /// Mock `EFI_SIMPLE_NETWORK_PROTOCOL.Transmit` callback verifying forwarded arguments.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * If `buf` is non-null, `buf` points to `buf_size` (`<= isize::MAX as usize`)
+        ///   consecutive initialized `u8` bytes within a single live allocation, valid for reads
+        ///   without conflicting mutation.
+        /// * `src` and `dest` are non-null, aligned for [`EfiMacAddress`], and valid for reads of
+        ///   one initialized [`EfiMacAddress`] without conflicting mutation.
+        /// * `protocol` is non-null, aligned for `u16`, and valid for reads of one initialized
+        ///   `u16` without conflicting mutation.
         unsafe extern "efiapi" fn c_transmit(
             _: *mut EfiSimpleNetworkProtocol,
             header_size: usize,
@@ -281,7 +293,7 @@ mod test {
 
     #[test]
     fn test_transmit_propagates_not_ready() {
-        unsafe extern "efiapi" fn c_not_ready(
+        extern "efiapi" fn c_not_ready(
             _: *mut EfiSimpleNetworkProtocol,
             _: usize,
             _: usize,

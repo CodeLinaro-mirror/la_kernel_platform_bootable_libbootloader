@@ -79,7 +79,16 @@ mod test {
         const DEVICE_TREE_BUFFER: &[u8] = b"this_is_device_tree";
         const UPDATED_DEVICE_TREE_BUFFER: &[u8] = b"this_is_device_trie";
 
-        // C callback implementation to modify provided FDT to UPDATED_DEVICE_TREE_BUFFER.
+        /// Mock `EFI_DT_FIXUP_PROTOCOL.Fixup` callback that rewrites the FDT in place.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `buffer_size` is non-null, aligned for `usize`, and valid for reads of an initialized
+        ///   `usize` (`*buffer_size <= isize::MAX as usize`) without conflicting writes.
+        /// * `device_tree` is non-null and points to `*buffer_size` consecutive initialized `u8`
+        ///   bytes within a single live allocation (disjoint from `buffer_size`), valid for
+        ///   exclusive reads and writes with no aliasing references.
         unsafe extern "efiapi" fn c_modify(
             _: *mut EfiDtFixupProtocol,
             device_tree: *mut c_void,
@@ -111,7 +120,13 @@ mod test {
     #[test]
     fn fixup_device_tree_fixup_buffer_too_small() {
         const EXPECTED_REQUESTED_FIXUP_SIZE: usize = 256;
-        // C callback implementation to return an error.
+
+        /// Mock `EFI_DT_FIXUP_PROTOCOL.Fixup` callback that reports `EFI_BUFFER_TOO_SMALL`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `buffer_size` is non-null, aligned for `usize`, and valid
+        /// for exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_error(
             _: *mut EfiDtFixupProtocol,
             _: *mut c_void,
