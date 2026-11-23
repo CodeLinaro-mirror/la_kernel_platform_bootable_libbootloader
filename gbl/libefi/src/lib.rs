@@ -1301,12 +1301,21 @@ impl Drop for Event<'_, '_> {
 ///
 /// # Safety
 ///
-///   `ctx` must point to a `EventNotify` type object.
-///   `ctx` must live longer than the event.
-///   There should be no other references to `ctx`.
+/// The caller must ensure that if `ctx` is non-null:
+/// * `ctx` is properly aligned for [`EventNotify`] and points to an initialized, valid
+///   [`EventNotify`] instance (including a live `cb` trait object) within a single live allocation.
+/// * For the entire duration of this call (including while the notification closure executes), no
+///   other reference or pointer reads or mutates `*ctx` or its callback closure (in particular,
+///   this callback must not be invoked concurrently or reentrantly with the same `ctx`).
 unsafe extern "efiapi" fn efi_event_cb(event: EfiEvent, ctx: *mut core::ffi::c_void) {
-    // SAFETY: By safety requirement of this function, ctx points to a valid `EventNotify` object,
-    // outlives the event/the function call, and there is no other borrows.
+    // SAFETY:
+    // * Contract (`pointer::as_mut` creating `Option<&mut EventNotify>`): if `ctx` is non-null, it
+    //   must be properly aligned for `EventNotify`, dereferenceable, point to an initialized valid
+    //   `EventNotify`, and have exclusive mutable access for the lifetime of the returned
+    //   `&mut EventNotify`.
+    // * Discharged directly by this function's `# Safety` contract; the `&mut EventNotify` borrow
+    //   lasts only for this call, and no concurrent or reentrant access aliases `*ctx` while
+    //   `(event_cb.cb)(event)` runs.
     let event_cb = unsafe { (ctx as *mut EventNotify).as_mut() }.expect("Event context is null");
     (event_cb.cb)(event);
 }

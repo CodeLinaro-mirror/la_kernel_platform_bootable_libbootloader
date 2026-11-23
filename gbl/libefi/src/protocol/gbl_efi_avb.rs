@@ -625,7 +625,10 @@ mod test {
             _: *mut GblEfiAvbProtocol,
             flags_ptr: *mut GblEfiAvbDeviceStatus,
         ) -> EfiStatus {
-            // SAFETY: flags_ptr is a valid u64 pointer available to write.
+            // SAFETY:
+            // * Contract (raw pointer write `*flags_ptr`; `u64: Copy` has no drop glue):
+            //   `flags_ptr` is non-null, aligned for `GblEfiAvbDeviceStatus`, and valid for
+            //   exclusive writes per this function's `# Safety` contract.
             unsafe { *flags_ptr = efi_types::GBL_EFI_AVB_DEVICE_STATUS_UNLOCKED };
             EFI_STATUS_SUCCESS
         }
@@ -686,15 +689,19 @@ mod test {
             validation_status_ptr: *mut GblEfiAvbKeyValidationStatus,
         ) -> EfiStatus {
             // SAFETY:
-            // * `public_key_ptr` is a non-null pointer to the buffer at least `public_key_len`
-            // size.
+            // * Contract (`slice::from_raw_parts`): `public_key_ptr` is non-null, 1-byte aligned
+            //   for `u8`, and by this function's `# Safety` contract points to `public_key_len`
+            //   (`<= isize::MAX`) initialized, unmutated bytes in a single live allocation for the
+            //   duration of this call.
             let public_key_buffer = unsafe { from_raw_parts(public_key_ptr, public_key_len) };
 
             assert_eq!(public_key_buffer, EXPECTED_PUBLIC_KEY);
 
             // SAFETY:
-            // * `validation_status_ptr` is a non-null pointer to GblEfiAvbKeyValidationStatus
-            // available to write.
+            // * Contract (raw pointer write `*validation_status_ptr`; `Copy` integer type has no
+            //   drop glue): `validation_status_ptr` is non-null, aligned for
+            //   `GblEfiAvbKeyValidationStatus`, and valid for exclusive writes per this function's
+            //   `# Safety` contract.
             unsafe { *validation_status_ptr = EXPECTED_STATUS };
 
             EFI_STATUS_SUCCESS
@@ -754,7 +761,10 @@ mod test {
             result: *const GblEfiAvbVerificationResult,
         ) -> EfiStatus {
             // SAFETY:
-            // * `result` is non-null.
+            // * Contract (raw pointer field read `(*result).color_flags`): by this function's
+            //   `# Safety` contract, `result` is non-null, aligned for
+            //   `GblEfiAvbVerificationResult`, and points to an initialized, unmutated instance
+            //   whose `color_flags` (`Copy`) field is valid for reads.
             assert_eq!(unsafe { (*result).color_flags }, COLOR);
             EFI_STATUS_SUCCESS
         }
@@ -813,8 +823,10 @@ mod test {
         ) -> EfiStatus {
             assert_eq!(index_location, EXPECTED_INDEX_LOCATION);
 
-            // SAFETY: By safety requirement of this function, `rollback_index_ptr` is a valid
-            // pointer.
+            // SAFETY:
+            // * Contract (raw pointer write `*rollback_index_ptr`; `u64: Copy` has no drop glue):
+            //   `rollback_index_ptr` is non-null, aligned for `u64`, and valid for exclusive writes
+            //   per this function's `# Safety` contract.
             unsafe { *rollback_index_ptr = EXPECTED_ROLLBACK_INDEX };
             EFI_STATUS_SUCCESS
         }
@@ -923,19 +935,29 @@ mod test {
         ) -> EfiStatus {
             assert_eq!(
                 // SAFETY:
-                // * `name` is a valid pointer to null-terminated string.
+                // * Contract (`CStr::from_ptr`): `name` is non-null and by this function's
+                //   `# Safety` contract points to an initialized, unmutated NUL-terminated byte
+                //   string within a single live allocation of `<= isize::MAX` bytes for the
+                //   duration of this call.
                 unsafe { CStr::from_ptr(name as _) },
                 EXPECTED_NAME
             );
             assert_eq!(
                 // SAFETY:
-                // * `value_size` is a valid non-null pointer to `usize` value.
+                // * Contract (`ptr::read` of `usize: Copy`): `value_size` is non-null, aligned for
+                //   `usize`, and points to an initialized `usize` per this function's `# Safety`
+                //   contract.
                 unsafe { ptr::read(value_size) },
                 EXPECTED_VALUE.len()
             );
 
             // SAFETY:
-            // * `value` is non-null pointer available for write.
+            // * Contract (`slice::from_raw_parts_mut`): the assertion above established
+            //   `*value_size == EXPECTED_VALUE.len() > 0` (`<= isize::MAX`), so by this function's
+            //   `# Safety` contract `value` is non-null, 1-byte aligned for `u8`, and points to
+            //   `EXPECTED_VALUE.len()` initialized, exclusively accessible `u8` bytes in a single
+            //   live allocation disjoint from `name` and `value_size` for the duration of this
+            //   call.
             let value_buffer = unsafe { from_raw_parts_mut(value, EXPECTED_VALUE.len()) };
             value_buffer.copy_from_slice(EXPECTED_VALUE);
 
@@ -975,7 +997,8 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `value_size` is a valid non-null pointer to `usize` value.
+            // * Contract (`ptr::write`): `value_size` is non-null, aligned for `usize`, and valid
+            //   for exclusive writes per this function's `# Safety` contract.
             unsafe { ptr::write(value_size, EXPECTED_BUFFER_SIZE) };
 
             EFI_STATUS_BUFFER_TOO_SMALL
@@ -1020,14 +1043,21 @@ mod test {
         ) -> EfiStatus {
             assert_eq!(
                 // SAFETY:
-                // * `name` is a valid pointer to null-terminated string.
+                // * Contract (`CStr::from_ptr`): `name` is non-null and by this function's
+                //   `# Safety` contract points to an initialized, unmutated NUL-terminated byte
+                //   string within a single live allocation of `<= isize::MAX` bytes for the
+                //   duration of this call.
                 unsafe { CStr::from_ptr(name as _) },
                 EXPECTED_NAME
             );
             assert_eq!(value_size, EXPECTED_VALUE.len());
 
             // SAFETY:
-            // * `value` is a valid pointer to `value_size` bytes.
+            // * Contract (`slice::from_raw_parts`): the assertion above established
+            //   `value_size == EXPECTED_VALUE.len() > 0` (`<= isize::MAX`), so by this function's
+            //   `# Safety` contract `value` is non-null, 1-byte aligned for `u8`, and points to
+            //   `value_size` initialized, unmutated bytes in a single live allocation for the
+            //   duration of this call.
             let value_buffer = unsafe { from_raw_parts(value, value_size) };
             assert_eq!(value_buffer, EXPECTED_VALUE);
 
@@ -1067,7 +1097,10 @@ mod test {
         ) -> EfiStatus {
             assert_eq!(
                 // SAFETY:
-                // * `name` is a valid pointer to null-terminated string.
+                // * Contract (`CStr::from_ptr`): `name` is non-null and by this function's
+                //   `# Safety` contract points to an initialized, unmutated NUL-terminated byte
+                //   string within a single live allocation of `<= isize::MAX` bytes for the
+                //   duration of this call.
                 unsafe { CStr::from_ptr(name as _) },
                 EXPECTED_NAME
             );
@@ -1108,7 +1141,10 @@ mod test {
         ) -> EfiStatus {
             assert_eq!(
                 // SAFETY:
-                // * `name` is a valid pointer to null-terminated string.
+                // * Contract (`CStr::from_ptr`): `name` is non-null and by this function's
+                //   `# Safety` contract points to an initialized, unmutated NUL-terminated byte
+                //   string within a single live allocation of `<= isize::MAX` bytes for the
+                //   duration of this call.
                 unsafe { CStr::from_ptr(name as _) },
                 EXPECTED_NAME
             );

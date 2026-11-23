@@ -138,7 +138,9 @@ mod test {
             buffer_size: *mut usize,
         ) -> EfiStatus {
             // SAFETY:
-            // * `buffer_size` is a valid pointer to writtable usize buffer.
+            // * Contract (raw pointer write `*buffer_size`; `usize: Copy` has no drop glue):
+            //   `buffer_size` is non-null, aligned for `usize`, and valid for exclusive writes per
+            //   this function's `# Safety` contract.
             unsafe {
                 *buffer_size = EXPECTED_REQUESTED_FIXUP_SIZE;
             }

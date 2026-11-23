@@ -89,19 +89,36 @@ impl PrefixData {
         Layout::from_size_align(self.size, 1).ok()
     }
 
-    /// Reads prefix data based on ptr
+    /// Reads the allocation header stored immediately before `ptr`.
     ///
     /// # Safety
-    /// * `ptr` must be allocated by `gbl_malloc` and has enough padding before `ptr` to hold prefix
-    ///   data. Which consists of offset and size values.
+    ///
+    /// The caller must ensure that:
+    /// * `ptr` is a non-null pointer returned by [`gbl_malloc`] whose underlying global-allocator
+    ///   allocation is still live (not yet freed by [`gbl_free`] or [`gbl_realloc`]).
+    /// * The `2 * size_of::<usize>()` metadata bytes immediately preceding `ptr` within that same
+    ///   allocation remain initialized to the `(size, offset)` header written by [`gbl_malloc`] and
+    ///   are not concurrently mutated or mutably aliased for the duration of this call.
+    ///
+    /// Returns the [`PrefixData`] header written by [`gbl_malloc`], where `ptr.sub(prefix.offset)`
+    /// is the base pointer of the live allocation created with `prefix.layout().unwrap()` and
+    /// `prefix.offset <= prefix.size`.
     pub unsafe fn from_ptr(ptr: *mut u8) -> PrefixData {
         let mut prefix = PrefixData::default();
 
-        // Read size used in allocation from prefix data.
+        // Read the allocation-base byte offset stored immediately before `ptr`.
         prefix.offset = usize::from_ne_bytes(
             // SAFETY:
-            // Function requires `ptr` to be allocated by `gbl_malloc` and has enough padding
-            // before `ptr` to hold prefix data.
+            // * Contract (`ptr::sub`): `size_of_val(&prefix.offset)` (`size_of::<usize>()`) fits in
+            //   `isize`, and by this function's `# Safety` contract `ptr` points at least
+            //   `2 * size_of::<usize>()` bytes into a live `gbl_malloc` allocation, so `ptr` and
+            //   `ptr.sub(size_of_val(&prefix.offset))` lie within the same allocated object without
+            //   address wraparound.
+            // * Contract (`slice::from_raw_parts`): the resulting pointer is non-null, 1-byte
+            //   aligned for `u8`, and by this function's `# Safety` contract points to
+            //   `size_of_val(&prefix.offset)` (`<= isize::MAX`) initialized, unmutated metadata
+            //   bytes within that live `gbl_malloc` allocation for the duration of this temporary
+            //   slice.
             unsafe {
                 core::slice::from_raw_parts(
                     ptr.sub(size_of_val(&prefix.offset)),
@@ -112,11 +129,17 @@ impl PrefixData {
             .unwrap(),
         );
 
-        // Read offset for unaligned pointer from prefix data.
+        // Read the total allocation size stored immediately before `offset`.
         prefix.size = usize::from_ne_bytes(
             // SAFETY:
-            // Function requires `ptr` to be allocated by `gbl_malloc` and has enough padding
-            // before `ptr` to hold prefix data.
+            // * Contract (`ptr::sub`): `size_of_val(&prefix.offset) + size_of_val(&prefix.size)`
+            //   (`2 * size_of::<usize>()`) fits in `isize`, and by this function's `# Safety`
+            //   contract `ptr` points at least that many bytes into the same live `gbl_malloc`
+            //   allocation without address wraparound.
+            // * Contract (`slice::from_raw_parts`): the resulting pointer is non-null, 1-byte
+            //   aligned for `u8`, and by this function's `# Safety` contract points to
+            //   `size_of_val(&prefix.size)` (`<= isize::MAX`) initialized, unmutated metadata bytes
+            //   within that live `gbl_malloc` allocation for the duration of this temporary slice.
             unsafe {
                 core::slice::from_raw_parts(
                     ptr.sub(size_of_val(&prefix.offset) + size_of_val(&prefix.size)),

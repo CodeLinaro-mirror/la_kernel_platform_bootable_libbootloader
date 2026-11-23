@@ -183,7 +183,9 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `fixup_size` is a valid pointer to writtable usize buffer.
+            // * Contract (raw pointer write `*fixup_size`; `usize: Copy` has no drop glue):
+            //   `fixup_size` is non-null, aligned for `usize`, and valid for exclusive writes per
+            //   this function's `# Safety` contract.
             unsafe {
                 *fixup_size = 0;
             }
@@ -329,7 +331,9 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `fixup_size` is a valid pointer to writtable usize buffer.
+            // * Contract (raw pointer write `*fixup_size`; `usize: Copy` has no drop glue):
+            //   `fixup_size` is non-null, aligned for `usize`, and valid for exclusive writes per
+            //   this function's `# Safety` contract.
             unsafe {
                 *fixup_size = EXPECTED_REQUESTED_FIXUP_SIZE;
             }
@@ -479,7 +483,9 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `fixup_size` is a valid pointer to writable usize buffer.
+            // * Contract (raw pointer write `*fixup_size`; `usize: Copy` has no drop glue):
+            //   `fixup_size` is non-null, aligned for `usize`, and valid for exclusive writes per
+            //   this function's `# Safety` contract.
             unsafe {
                 *fixup_size = EXPECTED_REQUESTED_FIXUP_SIZE;
             }
@@ -550,7 +556,10 @@ mod test {
             assert_eq!(num, 1);
 
             // SAFETY:
-            // * device_trees is non-null buffer available for write.
+            // * Contract (raw pointer field write `(*device_trees).selected`; `bool: Copy` has no
+            //   drop glue): `num == 1` was asserted above, so by this function's `# Safety`
+            //   contract `device_trees` is non-null, aligned for `GblEfiVerifiedDeviceTree`, and
+            //   valid for exclusive writes to its first initialized element.
             unsafe {
                 (*device_trees).selected = true;
             }
@@ -601,12 +610,18 @@ mod test {
             assert_eq!(metadata_size, 0);
             assert!(metadata.is_null());
 
-            // SAFETY: `fit` points to a valid buffer of `fit_size` length.
+            // SAFETY:
+            // * Contract (`slice::from_raw_parts`): `fit` was checked non-null above, is 1-byte
+            //   aligned for `u8`, `fit_size == FIT_BUFFER.len() <= isize::MAX as usize`, and by
+            //   this function's `# Safety` contract points to `fit_size` initialized, unmutated
+            //   bytes in a single live allocation for the duration of this call.
             let received_fit = unsafe { std::slice::from_raw_parts(fit, fit_size) };
             assert_eq!(received_fit, FIT_BUFFER);
 
             // SAFETY:
-            // * `selected_configuration_offset` is a valid pointer to writtable usize buffer.
+            // * Contract (raw pointer write `*selected_configuration_offset`; `usize: Copy` has no
+            //   drop glue): `selected_configuration_offset` is non-null, aligned for `usize`, and
+            //   valid for exclusive writes per this function's `# Safety` contract.
             unsafe {
                 *selected_configuration_offset = EXPECTED_SELECTED_CONFIGURATION_OFFSET;
             }

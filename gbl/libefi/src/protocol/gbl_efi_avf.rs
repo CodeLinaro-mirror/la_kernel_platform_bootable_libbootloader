@@ -111,7 +111,9 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `size` is a valid pointer to writtable usize buffer.
+            // * Contract (raw pointer write `*size`; `usize: Copy` has no drop glue): `size` is
+            //   non-null, aligned for `usize`, and valid for exclusive writes per this function's
+            //   `# Safety` contract.
             unsafe {
                 *size = 0;
             }
@@ -232,7 +234,9 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `size` is a valid, writable pointer supplied by the caller.
+            // * Contract (raw pointer write `*size`; `usize: Copy` has no drop glue): `size` is
+            //   non-null, aligned for `usize`, and valid for exclusive writes per this function's
+            //   `# Safety` contract.
             unsafe {
                 *size = EXPECTED_REQUIRED_SIZE;
             }
@@ -268,7 +272,9 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `size` is a valid, writable pointer supplied by the caller.
+            // * Contract (raw pointer write `*size`; `usize: Copy` has no drop glue): `size` is
+            //   non-null, aligned for `usize`, and valid for exclusive writes per this function's
+            //   `# Safety` contract.
             unsafe { *size = 0 };
             EFI_STATUS_SUCCESS
         }
@@ -383,7 +389,9 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `size` is a valid, writable pointer supplied by the caller.
+            // * Contract (raw pointer write `*size`; `usize: Copy` has no drop glue): `size` is
+            //   non-null, aligned for `usize`, and valid for exclusive writes per this function's
+            //   `# Safety` contract.
             unsafe { *size = EXPECTED_REQUIRED_SIZE };
             EFI_STATUS_BUFFER_TOO_SMALL
         }
