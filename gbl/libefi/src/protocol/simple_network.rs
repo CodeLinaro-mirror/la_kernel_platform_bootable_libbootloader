@@ -264,10 +264,19 @@ mod test {
             assert_eq!(header_size, HEADER_SIZE);
             assert_eq!(buf_size, PAYLOAD.len());
             assert!(!buf.is_null(), "expected non-null transmit buffer");
-            // SAFETY: `buf`, `src`, `dest`, and `protocol` are valid for the duration of this
-            // mock callback as passed by `SimpleNetworkProtocol::transmit`.
+            // SAFETY:
+            // * Contract (`slice::from_raw_parts`): `buf` was checked non-null above, is 1-byte
+            //   aligned for `u8`, `buf_size == PAYLOAD.len() <= isize::MAX as usize`, and by this
+            //   function's `# Safety` contract points to `buf_size` initialized, unmutated bytes in
+            //   a single live allocation for the duration of this call.
+            let frame_bytes = unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), buf_size) };
+            assert_eq!(frame_bytes, &PAYLOAD);
+            // SAFETY:
+            // * Contract (raw pointer reads of `src`, `dest`, and `protocol`): by this function's
+            //   `# Safety` contract, each pointer is non-null, properly aligned for its `Copy`
+            //   pointee type, and points to an initialized, unmutated value for the duration of
+            //   this call.
             unsafe {
-                assert_eq!(core::slice::from_raw_parts(buf.cast::<u8>(), buf_size), &PAYLOAD);
                 assert_eq!((*src).addr[0], 0x11);
                 assert_eq!((*dest).addr[0], 0x22);
                 assert_eq!(*protocol, PROTOCOL);

@@ -378,23 +378,34 @@ mod test {
             let names_and_flags = NAMES_AND_FLAGS.take();
             let return_value = RETURN_VALUE.replace(EFI_STATUS_SUCCESS);
 
-            // SAFETY: API guarantees `num_partitions` points to a writeable usize.
-            let num_partitions = unsafe { num_partitions.as_mut().unwrap() };
+            // SAFETY:
+            // * Contract (`pointer::as_mut`): by this function's `# Safety` contract,
+            //   `num_partitions` is non-null, aligned for `usize`, initialized, and exclusively
+            //   accessible (disjoint from `partitions` and all `base_name` buffers) for the
+            //   duration of this call.
+            let num_partitions = unsafe { num_partitions.as_mut() }.unwrap();
 
-            // SAFETY: API guarantees `partitions` points to a writeable array of `num_partitions`.
+            // SAFETY:
+            // * Contract (`slice::from_raw_parts_mut`): by this function's `# Safety` contract,
+            //   `partitions` is non-null, aligned for `GblEfiAvbPartitionAttributes`, and points to
+            //   `*num_partitions` (`* size_of::<GblEfiAvbPartitionAttributes>() <= isize::MAX`)
+            //   initialized, exclusively accessible elements in a single live allocation disjoint
+            //   from `num_partitions` and all `base_name` buffers for the duration of this call.
             let partitions = unsafe { from_raw_parts_mut(partitions, *num_partitions) };
 
             for ((name_bytes, flags), partition) in
                 names_and_flags.iter().zip(partitions.iter_mut())
             {
-                // SAFETY: API guarantees each partition `base_name` points to writeable array
-                // of `base_name_len` bytes. We use `min()` to ensure we stay inside this buffer.
+                let copy_len = min(partition.base_name_len, name_bytes.len());
+                // SAFETY:
+                // * Contract (`ptr::copy_nonoverlapping`): `copy_len <= name_bytes.len()` so
+                //   `name_bytes.as_ptr()` (`&'static [u8]`) is valid for reads of `copy_len` bytes;
+                //   by this function's `# Safety` contract `partition.base_name` is non-null,
+                //   1-byte aligned, and valid for exclusive writes of `copy_len`
+                //   (`<= partition.base_name_len`) bytes; and `'static` `name_bytes` cannot overlap
+                //   the caller's mutable `partition.base_name` buffer.
                 unsafe {
-                    ptr::copy_nonoverlapping(
-                        name_bytes.as_ptr(),
-                        partition.base_name,
-                        min(partition.base_name_len, name_bytes.len()),
-                    )
+                    ptr::copy_nonoverlapping(name_bytes.as_ptr(), partition.base_name, copy_len)
                 };
 
                 // Update the length field to indicate how much we wrote.

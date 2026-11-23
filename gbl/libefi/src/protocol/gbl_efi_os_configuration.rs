@@ -220,9 +220,9 @@ mod test {
         ///   without conflicting mutation.
         /// * `fixup_size` is non-null, aligned for `usize`, disjoint from `bootconfig` and `fixup`,
         ///   and valid for exclusive reads and writes of one initialized `usize`.
-        /// * `fixup` is non-null and points to at least `EXPECTED_FIXUP.len()` consecutive
-        ///   initialized `u8` bytes within a single live allocation (disjoint from `bootconfig` and
-        ///   `fixup_size`), valid for exclusive reads and writes.
+        /// * `fixup` is non-null, disjoint from `bootconfig` and `fixup_size`, and valid for
+        ///   exclusive writes of `*fixup_size` `u8` bytes (within a single live allocation when
+        ///   `*fixup_size > 0`).
         unsafe extern "efiapi" fn c_add_ef(
             _: *mut GblEfiOsConfigurationProtocol,
             bootconfig_size: usize,
@@ -231,19 +231,39 @@ mod test {
             fixup: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `bootconfig` is a valid pointer to the buffer at least `bootconfig_size` size.
+            // * Contract (`slice::from_raw_parts`): `bootconfig` is non-null, 1-byte aligned for
+            //   `u8`, and by this function's `# Safety` contract points to `bootconfig_size`
+            //   (`<= isize::MAX`) initialized, unmutated bytes in a single live allocation for the
+            //   duration of this call.
             let bootconfig_buffer = unsafe { slice::from_raw_parts(bootconfig, bootconfig_size) };
 
             assert_eq!(bootconfig_buffer, EXPECTED_BOOTCONFIG);
 
             // SAFETY:
-            // * `fixup` is a valid writtable buffer with enough space for test data.
-            // * `fixup_size` is a valid pointer to writtable usize buffer.
-            let fixup_buffer = unsafe {
+            // * Contract (raw pointer read `*fixup_size`): `fixup_size` is non-null, aligned for
+            //   `usize`, and points to an initialized `usize` per this function's `# Safety`
+            //   contract.
+            let capacity = unsafe { *fixup_size };
+            assert!(capacity >= EXPECTED_FIXUP.len(), "fixup buffer smaller than test payload");
+            // SAFETY:
+            // * Contract (raw pointer write `*fixup_size`): `fixup_size` remains valid for
+            //   exclusive writes of `usize` per this function's `# Safety` contract.
+            unsafe {
                 *fixup_size = EXPECTED_FIXUP.len();
-                slice::from_raw_parts_mut(fixup, *fixup_size)
-            };
-            fixup_buffer.copy_from_slice(EXPECTED_FIXUP);
+            }
+            // SAFETY:
+            // * Contract (`pointer::copy_from_nonoverlapping`; `u8: Copy` has no drop glue):
+            //   - `EXPECTED_FIXUP.as_ptr()` is non-null, 1-byte aligned for `u8`, and valid for
+            //     reads of `EXPECTED_FIXUP.len()` initialized bytes (`'static` slice literal).
+            //   - `fixup` is non-null, 1-byte aligned for `u8`, and valid for exclusive writes of
+            //     `EXPECTED_FIXUP.len() <= capacity` bytes within a single live allocation per
+            //     `# Safety` and the `assert!` above (`fixup` is disjoint from `bootconfig` and
+            //     `fixup_size`).
+            //   - Because `fixup` is valid for exclusive writes while `EXPECTED_FIXUP` lives in
+            //     immutable `'static` memory, the copied byte ranges do not overlap.
+            unsafe {
+                fixup.copy_from_nonoverlapping(EXPECTED_FIXUP.as_ptr(), EXPECTED_FIXUP.len());
+            }
 
             EFI_STATUS_SUCCESS
         }
@@ -345,9 +365,9 @@ mod test {
         ///   valid for reads without conflicting mutation.
         /// * `fixup_size` is non-null, aligned for `usize`, disjoint from `commandline` and
         ///   `fixup`, and valid for exclusive reads and writes of one initialized `usize`.
-        /// * `fixup` is non-null and points to at least `EXPECTED_FIXUP.len()` consecutive
-        ///   initialized `u8` bytes within a single live allocation (disjoint from `commandline`
-        ///   and `fixup_size`), valid for exclusive reads and writes.
+        /// * `fixup` is non-null, disjoint from `commandline` and `fixup_size`, and valid for
+        ///   exclusive writes of `*fixup_size` `u8` bytes (within a single live allocation when
+        ///   `*fixup_size > 0`).
         unsafe extern "efiapi" fn c_add_de(
             _: *mut GblEfiOsConfigurationProtocol,
             commandline_size: usize,
@@ -356,19 +376,39 @@ mod test {
             fixup: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `commandline` is a valid pointer to a null-terminated string.
-            let commandline = unsafe { CStr::from_ptr(commandline as _) };
+            // * Contract (`CStr::from_ptr`): `commandline` is non-null and by this function's
+            //   `# Safety` contract points to an initialized, unmutated NUL-terminated byte string
+            //   within a single live allocation of `<= isize::MAX` bytes for the duration of this
+            //   call.
+            let commandline = unsafe { CStr::from_ptr(commandline.cast()) };
             assert_eq!(commandline, EXPECTED_COMMANDLINE);
             assert_eq!(commandline_size, EXPECTED_COMMANDLINE.count_bytes());
 
             // SAFETY:
-            // * `fixup` is a valid writable buffer with enough space for test data.
-            // * `fixup_size` is a valid pointer to writable usize buffer.
-            let fixup_buffer = unsafe {
+            // * Contract (raw pointer read `*fixup_size`): `fixup_size` is non-null, aligned for
+            //   `usize`, and points to an initialized `usize` per this function's `# Safety`
+            //   contract.
+            let capacity = unsafe { *fixup_size };
+            assert!(capacity >= EXPECTED_FIXUP.len(), "fixup buffer smaller than test payload");
+            // SAFETY:
+            // * Contract (raw pointer write `*fixup_size`): `fixup_size` remains valid for
+            //   exclusive writes of `usize` per this function's `# Safety` contract.
+            unsafe {
                 *fixup_size = EXPECTED_FIXUP.len();
-                slice::from_raw_parts_mut(fixup, *fixup_size)
-            };
-            fixup_buffer.copy_from_slice(EXPECTED_FIXUP);
+            }
+            // SAFETY:
+            // * Contract (`pointer::copy_from_nonoverlapping`; `u8: Copy` has no drop glue):
+            //   - `EXPECTED_FIXUP.as_ptr()` is non-null, 1-byte aligned for `u8`, and valid for
+            //     reads of `EXPECTED_FIXUP.len()` initialized bytes (`'static` slice literal).
+            //   - `fixup` is non-null, 1-byte aligned for `u8`, and valid for exclusive writes of
+            //     `EXPECTED_FIXUP.len() <= capacity` bytes within a single live allocation per
+            //     `# Safety` and the `assert!` above (`fixup` is disjoint from `commandline` and
+            //     `fixup_size`).
+            //   - Because `fixup` is valid for exclusive writes while `EXPECTED_FIXUP` lives in
+            //     immutable `'static` memory, the copied byte ranges do not overlap.
+            unsafe {
+                fixup.copy_from_nonoverlapping(EXPECTED_FIXUP.as_ptr(), EXPECTED_FIXUP.len());
+            }
 
             EFI_STATUS_SUCCESS
         }

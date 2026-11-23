@@ -95,11 +95,16 @@ mod test {
             buffer_size: *mut usize,
         ) -> EfiStatus {
             // SAFETY:
-            // * `device_tree` is a valid pointer to the writtable buffer at least `buffer_size`
-            // size.
-            // * `buffer_size` is a valid pointer to usize.
-            let fdt_buffer =
-                unsafe { slice::from_raw_parts_mut(device_tree as *mut u8, *buffer_size) };
+            // * Contract (raw pointer read `*buffer_size`): `buffer_size` is non-null, aligned for
+            //   `usize`, and points to an initialized `usize` per this function's `# Safety`
+            //   contract.
+            let len = unsafe { *buffer_size };
+            // SAFETY:
+            // * Contract (`slice::from_raw_parts_mut`): `device_tree` is non-null, 1-byte aligned
+            //   for `u8`, and by this function's `# Safety` contract points to `len`
+            //   (`<= isize::MAX`) initialized, exclusively accessible `u8` bytes within a single
+            //   live allocation for the duration of this call.
+            let fdt_buffer = unsafe { slice::from_raw_parts_mut(device_tree.cast::<u8>(), len) };
             assert_eq!(fdt_buffer, DEVICE_TREE_BUFFER);
 
             fdt_buffer.copy_from_slice(UPDATED_DEVICE_TREE_BUFFER);

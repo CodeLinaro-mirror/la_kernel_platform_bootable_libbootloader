@@ -252,7 +252,13 @@ pub(crate) mod test {
         service_binding_call_traces()
     }
 
-    pub extern "efiapi" fn create_child(
+    /// Mock of `EFI_SERVICE_BINDING_PROTOCOL.CreateChild` for unit tests.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that if `child_handle` is non-null, it is properly aligned for
+    /// `EfiHandle` and valid for exclusive writes of one `EfiHandle` for the duration of this call.
+    pub unsafe extern "efiapi" fn create_child(
         _: *mut EfiServiceBindingProtocol,
         child_handle: *mut EfiHandle,
     ) -> EfiStatus {
@@ -265,7 +271,9 @@ pub(crate) mod test {
                 EFI_STATUS_INVALID_PARAMETER
             } else {
                 // SAFETY:
-                // * `child_handle` is not null.
+                // * Contract (raw pointer write `*child_handle`; `EfiHandle: Copy` has no drop
+                //   glue): `child_handle` was checked non-null above, and by this function's
+                //   `# Safety` contract is aligned for `EfiHandle` and valid for exclusive writes.
                 unsafe { *child_handle = handle };
                 status
             }
