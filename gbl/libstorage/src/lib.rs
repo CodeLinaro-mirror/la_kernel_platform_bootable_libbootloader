@@ -58,7 +58,7 @@ macro_rules! try_until_resources_available {
 }
 
 mod algorithm;
-use algorithm::{erase_async, read_async, write_async};
+use algorithm::{erase_async, read_aligned_all, read_async, write_aligned_all, write_async};
 
 pub mod ram_block;
 pub use ram_block::RamBlockIo;
@@ -425,6 +425,19 @@ fn is_buffer_aligned<'a>(buffer: impl Into<&'a mut UninitSlice>, alignment: u64)
     is_aligned(buffer.into().as_mut_ptr() as usize, alignment)
 }
 
+/// Checks if `offset`, `buffer.len()`, and `buffer` address all satisfy `info`'s alignment
+/// requirements for direct block I/O.
+fn is_io_aligned<'a>(
+    info: BlockInfo,
+    offset: u64,
+    buffer: impl Into<&'a mut UninitSlice>,
+) -> Result<bool> {
+    let buffer = buffer.into();
+    Ok(is_aligned(offset, info.block_size)?
+        && is_aligned(buffer.len(), info.block_size)?
+        && is_buffer_aligned(buffer, info.alignment)?)
+}
+
 /// Check read/write range and calculate offset in number of blocks.
 fn check_range<'a>(
     info: BlockInfo,
@@ -523,6 +536,13 @@ impl<T: BlockIo, P: BufferPool> Disk<T, P> {
     /// * `out`: Buffer to store the read data.
     /// * Returns success when exactly `out.len()` number of bytes are read.
     pub async fn read<'a>(&self, offset: u64, out: impl Into<&'a mut UninitSlice>) -> Result<()> {
+        let out = out.into();
+        if out.len() == 0 {
+            return Ok(());
+        }
+        if is_io_aligned(self.io.info(), offset, &mut *out)? {
+            return read_aligned_all(&self.io, offset, out).await;
+        }
         let mut scratch = self.pool.allocate_async().await;
         read_async(&self.io, offset, out, &mut scratch).await
     }
@@ -538,6 +558,12 @@ impl<T: BlockIo, P: BufferPool> Disk<T, P> {
     ///
     /// * Returns success when exactly `data.len()` number of bytes are written.
     pub async fn write(&self, offset: u64, data: &mut [u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if is_io_aligned(self.io.info(), offset, &mut *data)? {
+            return write_aligned_all(&self.io, offset, data).await;
+        }
         let mut scratch = self.pool.allocate_async().await;
         write_async(&self.io, offset, data, &mut scratch).await
     }
@@ -1407,5 +1433,45 @@ mod test {
         let mut raw_io = RamBlockIo::new(512, 32, vec![0u8; KiB!(4)]);
         raw_io.set_async(true);
         assert!(check_is_async(Box::new(raw_io)));
+    }
+
+    #[test]
+    fn test_aligned_read_write_skips_scratch_pool() {
+        let disk = TestDisk::new_ram_alloc(512, 64, vec![0u8; KiB!(4)]).unwrap();
+        // Exhaust both scratch buffers in `disk.pool` so any attempt to call
+        // `self.pool.allocate_async()` would return `Poll::Pending` indefinitely.
+        let _s0 = disk.pool.allocate().unwrap();
+        let _s1 = disk.pool.allocate().unwrap();
+        assert!(disk.pool.allocate().is_none());
+
+        let mut write_buf: AlignedBuffer<u8> = AlignedBuffer::new(KiB!(1), 64);
+        write_buf.fill(0xa5);
+        assert_eq!(poll(&mut Box::pin(disk.write(512, &mut write_buf[..]))), Some(Ok(())));
+
+        let mut read_buf: AlignedBuffer<u8> = AlignedBuffer::new(KiB!(1), 64);
+        assert_eq!(poll(&mut Box::pin(disk.read(512, &mut read_buf[..]))), Some(Ok(())));
+        assert_eq!(&read_buf[..], &write_buf[..]);
+
+        // Zero-length reads and writes return immediately without touching `io` or `pool`,
+        // regardless of offset or buffer alignment.
+        let writes_before = disk.io().num_writes();
+        let reads_before = disk.io().num_reads();
+        for (offset, buf_off) in [
+            (512, 0),         // aligned offset & buffer
+            (513, 1),         // unaligned offset & buffer
+            (KiB!(4), 0),     // at end of disk
+            (KiB!(8) + 1, 1), // past end of disk, unaligned
+        ] {
+            assert_eq!(
+                poll(&mut Box::pin(disk.write(offset, &mut write_buf[buf_off..buf_off]))),
+                Some(Ok(()))
+            );
+            assert_eq!(
+                poll(&mut Box::pin(disk.read(offset, &mut read_buf[buf_off..buf_off]))),
+                Some(Ok(()))
+            );
+        }
+        assert_eq!(disk.io().num_writes(), writes_before);
+        assert_eq!(disk.io().num_reads(), reads_before);
     }
 }
