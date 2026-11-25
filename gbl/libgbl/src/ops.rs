@@ -22,7 +22,7 @@ use crate::{
         PartitionName, SpecializedPartition,
     },
     gbl_println,
-    metrics::{FirmwareVersionMetrics, GblMetrics, GblTime},
+    metrics::{FirmwareVersionMetrics, GblMetrics, GblTime, Stopwatch},
     partition::{
         check_part_unique, read_unique_partition, read_unique_partition_sync,
         write_unique_partition_sync, GblDisk,
@@ -674,12 +674,40 @@ pub trait GblOps<'a> {
     /// Returns the hardware time interface.
     fn get_time(&self) -> Option<&impl GblTime>;
 
-    /// Returns a guard for mutable metrics access.
+    /// Returns a guard for mutable metrics access, or `None` if metrics are unsupported or
+    /// currently busy (e.g. contended or re-entered).
     ///
     /// This method implements internal mutability, so the implementation should be aware of
-    /// synchronization. The caller should treat the return type as a `MutexGuard` and ensure
-    /// minimal lifetime (drop as soon as possible) to avoid deadlocks.
+    /// synchronization and avoid blocking when metrics are busy. The caller should treat the
+    /// return type as a `MutexGuard` and ensure minimal lifetime (drop as soon as possible).
     fn get_metrics(&self) -> Option<impl DerefMut<Target = GblMetrics> + '_>;
+
+    /// Starts a [`Stopwatch`] backed by [`Self::get_time`] without borrowing `&self`.
+    fn start_stopwatch(&self) -> Stopwatch {
+        Stopwatch::start(self.get_time())
+    }
+
+    /// Stops `sw` and accumulates its elapsed ticks into a stage counter in [`Self::get_metrics`].
+    fn record_stage_ticks(
+        &self,
+        sw: Stopwatch,
+        select: impl FnOnce(&mut GblMetrics) -> &mut Option<u64>,
+    ) {
+        if let Some(ticks) = sw.elapsed_ticks(self.get_time())
+            && let Some(mut metrics) = self.get_metrics()
+        {
+            GblMetrics::add_ticks(select(&mut metrics), ticks);
+        }
+    }
+
+    /// Stops `sw` and records its elapsed ticks as partition I/O timing for `part`.
+    fn record_io_timing(&self, part: &str, sw: Stopwatch) {
+        if let Some(ticks) = sw.elapsed_ticks(self.get_time())
+            && let Some(mut metrics) = self.get_metrics()
+        {
+            metrics.add_io_timing_ticks(part, ticks);
+        }
+    }
 
     /// Returns firmware version metrics.
     fn get_firmware_version_metrics(&self) -> FirmwareVersionMetrics;
@@ -1095,6 +1123,7 @@ pub(crate) mod test {
         fmt::Debug,
         fmt::Write,
         ops::{Deref, DerefMut},
+        rc::Rc,
     };
     #[cfg(feature = "fuchsia")]
     use zbi::{ZbiFlags, ZbiType};
@@ -1268,23 +1297,37 @@ pub(crate) mod test {
     /// A fake implementation of [GblTime].
     pub struct FakeGblTime(RefCell<FakeGblTimeState>);
 
-    struct FakeGblTimeState {
-        ticks: Vec<u64>,
-        index: usize,
+    enum FakeGblTimeState {
+        Sequence { ticks: Vec<u64>, index: usize },
+        Clock { clock: Rc<Cell<u64>>, step: u64 },
     }
 
     impl FakeGblTime {
         pub fn new(ticks: Vec<u64>) -> Self {
-            Self(RefCell::new(FakeGblTimeState { ticks, index: 0 }))
+            Self(RefCell::new(FakeGblTimeState::Sequence { ticks, index: 0 }))
+        }
+
+        /// Creates a fake time source backed by a shared tick counter that advances by `step` on
+        /// every read so tests can inject explicit delays from callbacks.
+        pub fn from_clock(clock: Rc<Cell<u64>>, step: u64) -> Self {
+            Self(RefCell::new(FakeGblTimeState::Clock { clock, step }))
         }
     }
 
     impl GblTime for FakeGblTime {
         fn current_tick(&self) -> Result<u64, Error> {
-            let mut state = self.0.borrow_mut();
-            let val = state.ticks[state.index];
-            state.index += 1;
-            Ok(val)
+            match &mut *self.0.borrow_mut() {
+                FakeGblTimeState::Sequence { ticks, index } => {
+                    let val = ticks[*index];
+                    *index += 1;
+                    Ok(val)
+                }
+                FakeGblTimeState::Clock { clock, step } => {
+                    let val = clock.get();
+                    clock.set(val + *step);
+                    Ok(val)
+                }
+            }
         }
 
         fn elapsed_ticks(&self, start: u64) -> Result<u64, Error> {
