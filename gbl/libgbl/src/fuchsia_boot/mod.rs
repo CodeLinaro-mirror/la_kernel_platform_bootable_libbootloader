@@ -14,6 +14,8 @@
 
 //! This file provides APIs for loading, verifying and booting Fuchsia/Zircon.
 
+#[cfg(test)]
+use crate::slots::{Priority, Slot};
 use crate::{
     gbl_avb::ops::GblAvbOps, gbl_println, ops::OneShotBootMode, GblOps, Result as GblResult,
 };
@@ -34,6 +36,31 @@ pub use load::{zircon_load_verify_abr_with_buffer, zircon_main, LoadedVerifiedZi
 const DURABLE_BOOT_PARTITION: &str = "durable_boot";
 const MISC_PARTITION: &str = "misc";
 const ABR_PARTITION_ALIASES: &[&str] = &[DURABLE_BOOT_PARTITION, MISC_PARTITION];
+
+/// Normal bootable A/B slots in Fuchsia A/B/R (`'a'` and `'b'`), indexed `0` and `1`.
+/// Recovery slot `'r'` is an unconditional fallback and is not included in normal A/B slots.
+#[cfg(test)]
+pub(crate) const ABR_NORMAL_SLOTS: [SlotIndex; 2] = [SlotIndex::A, SlotIndex::B];
+
+/// Synthesized relative priorities for Fuchsia A/B/R slots, since `abr::SlotInfo` does not expose
+/// raw wire priority.
+#[cfg(test)]
+#[repr(u8)]
+enum AbrSlotPriority {
+    /// Unbootable slots and recovery slot `'r'`, which carry no A/B boot priority.
+    None = 0,
+    /// Bootable non-active A/B slot.
+    Inactive = 1,
+    /// Currently active bootable A/B slot.
+    Active = 2,
+}
+
+#[cfg(test)]
+impl From<AbrSlotPriority> for Priority {
+    fn from(priority: AbrSlotPriority) -> Self {
+        (priority as u8).into()
+    }
+}
 
 /// Helper function to find partition given a list of possible aliases.
 fn find_part_aliases<'a, 'b>(
@@ -69,6 +96,50 @@ impl<'b, T: GblOps<'b> + ?Sized> AbrOps for GblAbrOps<'_, T> {
     fn console(&mut self) -> Option<&mut dyn Write> {
         self.0.console_out()
     }
+}
+
+/// Converts `abr::SlotInfo` for `slot_index` into [`Slot`].
+///
+/// Recovery slot [`SlotIndex::R`] has no A/B priority metadata and is only selected as a fallback
+/// when both A and B are unbootable, so it is assigned [`AbrSlotPriority::None`] (`0`) while
+/// retaining `Bootability::Successful(0)` from `abr::get_slot_info(SlotIndex::R)`.
+#[cfg(test)]
+fn abr_slot_info_to_slot(slot_index: SlotIndex, info: abr::SlotInfo) -> Slot {
+    let priority =
+        if slot_index == SlotIndex::R || matches!(info.state, abr::SlotState::Unbootable(_)) {
+            AbrSlotPriority::None
+        } else if info.is_active {
+            AbrSlotPriority::Active
+        } else {
+            AbrSlotPriority::Inactive
+        };
+    Slot { suffix: slot_index.into(), priority: priority.into(), bootability: info.state.into() }
+}
+
+/// Reads Fuchsia A/B/R slot metadata for `slot` without modifying persistent storage.
+#[cfg(test)]
+pub(crate) fn abr_slot_info<'a>(
+    ops: &mut (impl GblOps<'a> + ?Sized),
+    slot: SlotIndex,
+) -> Result<Slot> {
+    Ok(abr_slot_info_to_slot(slot, abr::get_slot_info(&mut GblAbrOps(ops), slot)?))
+}
+
+/// Returns the currently active Fuchsia A/B/R slot (`a`, `b`, or `r` when neither A nor B is
+/// bootable) without modifying persistent storage.
+///
+/// Mirrors `abr::get_boot_slot(..., false)` (ignoring `one_shot_recovery`), while propagating
+/// A/B/R metadata read errors instead of silently falling back to slot `r`.
+#[cfg(test)]
+pub(crate) fn abr_current_slot<'a>(ops: &mut (impl GblOps<'a> + ?Sized)) -> Result<Slot> {
+    let mut abr_ops = GblAbrOps(ops);
+    for slot_index in [SlotIndex::A, SlotIndex::B, SlotIndex::R] {
+        let info = abr::get_slot_info(&mut abr_ops, slot_index)?;
+        if info.is_active {
+            return Ok(abr_slot_info_to_slot(slot_index, info));
+        }
+    }
+    Err(Error::InvalidState)
 }
 
 /// A helper for splitting the trailing unused portion of a ZBI container buffer.
@@ -210,9 +281,13 @@ pub(crate) mod test {
             test::{FakeGblOps, FakeGblOpsStorage, TestGblDisk},
             CertPermanentAttributes,
         },
+        slots::{self, Bootability, Suffix},
         tests::read_test_data,
     };
-    use abr::{get_and_clear_one_shot_flag, set_one_shot_bootloader};
+    use abr::{
+        get_and_clear_one_shot_flag, mark_slot_active, mark_slot_successful, mark_slot_unbootable,
+        set_one_shot_bootloader, set_one_shot_recovery, ABR_MAX_TRIES_REMAINING,
+    };
     use avb::{CERT_PIK_VERSION_LOCATION, CERT_PSK_VERSION_LOCATION};
     use std::collections::{BTreeSet, HashMap};
     use zerocopy::FromBytes;
@@ -363,5 +438,153 @@ pub(crate) mod test {
         // A/B/R metadata should be prioritized in the previous check and thus one-shot-bootloader
         // flag should be cleared.
         assert!(!zircon_check_enter_fastboot(&mut ops));
+    }
+
+    #[test]
+    fn test_abr_slot_info_default_is_read_only() {
+        let storage = create_storage();
+        let mut ops = create_gbl_ops(&storage);
+
+        let expected_a = Slot {
+            suffix: Suffix::from_char('a').unwrap(),
+            priority: AbrSlotPriority::Active.into(),
+            bootability: Bootability::Retriable(ABR_MAX_TRIES_REMAINING.into()),
+        };
+        let expected_b = Slot {
+            suffix: Suffix::from_char('b').unwrap(),
+            priority: AbrSlotPriority::Inactive.into(),
+            bootability: Bootability::Retriable(ABR_MAX_TRIES_REMAINING.into()),
+        };
+        let expected_r = Slot {
+            suffix: Suffix::from_char('r').unwrap(),
+            priority: AbrSlotPriority::None.into(),
+            bootability: Bootability::Successful(0u8.into()),
+        };
+
+        assert_eq!(ABR_NORMAL_SLOTS, [SlotIndex::A, SlotIndex::B]);
+        assert_eq!(abr_slot_info(&mut ops, SlotIndex::A), Ok(expected_a));
+        assert_eq!(abr_slot_info(&mut ops, SlotIndex::B), Ok(expected_b));
+        assert_eq!(abr_slot_info(&mut ops, SlotIndex::R), Ok(expected_r));
+        assert_eq!(abr_current_slot(&mut ops), Ok(expected_a));
+
+        // Queries must not initialize or write back A/B/R metadata on disk.
+        let mut raw = [0u8; abr::ABR_DATA_SIZE];
+        ops.read_from_partition_sync(DURABLE_BOOT_PARTITION, 0, &mut raw[..]).unwrap();
+        assert_eq!(raw, [0u8; abr::ABR_DATA_SIZE]);
+    }
+
+    #[test]
+    fn test_abr_slot_info_active_tries_and_successful() {
+        let storage = create_storage();
+        let mut ops = create_gbl_ops(&storage);
+
+        mark_slot_active(&mut GblAbrOps(&mut ops), SlotIndex::B).unwrap();
+        assert_eq!(
+            abr_current_slot(&mut ops),
+            Ok(Slot {
+                suffix: Suffix::from_char('b').unwrap(),
+                priority: AbrSlotPriority::Active.into(),
+                bootability: Bootability::Retriable(ABR_MAX_TRIES_REMAINING.into()),
+            })
+        );
+        assert_eq!(
+            abr_slot_info(&mut ops, SlotIndex::A),
+            Ok(Slot {
+                suffix: Suffix::from_char('a').unwrap(),
+                priority: AbrSlotPriority::Inactive.into(),
+                bootability: Bootability::Retriable(ABR_MAX_TRIES_REMAINING.into()),
+            })
+        );
+
+        // One-shot recovery flag does not change the reported active slot.
+        set_one_shot_recovery(&mut GblAbrOps(&mut ops), true).unwrap();
+        assert_eq!(abr_current_slot(&mut ops).unwrap().suffix.as_char(), 'b');
+        set_one_shot_recovery(&mut GblAbrOps(&mut ops), false).unwrap();
+
+        // Decrementing tries via boot attempt is reflected in slot info.
+        assert_eq!(get_boot_slot(&mut GblAbrOps(&mut ops), true), (SlotIndex::B, false));
+        assert_eq!(
+            abr_slot_info(&mut ops, SlotIndex::B),
+            Ok(Slot {
+                suffix: Suffix::from_char('b').unwrap(),
+                priority: AbrSlotPriority::Active.into(),
+                bootability: Bootability::Retriable((ABR_MAX_TRIES_REMAINING - 1).into()),
+            })
+        );
+
+        mark_slot_successful(&mut GblAbrOps(&mut ops), SlotIndex::B, false).unwrap();
+        assert_eq!(
+            abr_current_slot(&mut ops),
+            Ok(Slot {
+                suffix: Suffix::from_char('b').unwrap(),
+                priority: AbrSlotPriority::Active.into(),
+                bootability: Bootability::Successful(0u8.into()),
+            })
+        );
+    }
+
+    #[test]
+    fn test_abr_slot_info_unbootable_reasons_and_fallback() {
+        let storage = create_storage();
+        let mut ops = create_gbl_ops(&storage);
+
+        // Mark B active, then unbootable: current slot must fall back to bootable A rather than
+        // reporting last-marked-active B.
+        mark_slot_active(&mut GblAbrOps(&mut ops), SlotIndex::B).unwrap();
+        for (abr_reason, expected_reason) in [
+            (abr::UnbootableReason::NoMoreTries, slots::UnbootableReason::NoMoreTries),
+            (abr::UnbootableReason::OsRequested, slots::UnbootableReason::UserRequested),
+            (
+                abr::UnbootableReason::VerificationFailure,
+                slots::UnbootableReason::VerificationFailure,
+            ),
+            (abr::UnbootableReason::None, slots::UnbootableReason::Unknown),
+            (abr::UnbootableReason::Unknown(99), slots::UnbootableReason::Unknown),
+        ] {
+            mark_slot_unbootable(&mut GblAbrOps(&mut ops), SlotIndex::B, abr_reason).unwrap();
+            assert_eq!(
+                abr_slot_info(&mut ops, SlotIndex::B),
+                Ok(Slot {
+                    suffix: Suffix::from_char('b').unwrap(),
+                    priority: AbrSlotPriority::None.into(),
+                    bootability: Bootability::Unbootable(expected_reason),
+                })
+            );
+            assert_eq!(abr_current_slot(&mut ops).unwrap().suffix.as_char(), 'a');
+        }
+
+        // When both A and B are unbootable, current slot falls back to recovery slot R.
+        mark_slot_unbootable(
+            &mut GblAbrOps(&mut ops),
+            SlotIndex::A,
+            abr::UnbootableReason::NoMoreTries,
+        )
+        .unwrap();
+        assert_eq!(
+            abr_current_slot(&mut ops),
+            Ok(Slot {
+                suffix: Suffix::from_char('r').unwrap(),
+                priority: AbrSlotPriority::None.into(),
+                bootability: Bootability::Successful(0u8.into()),
+            })
+        );
+    }
+
+    #[test]
+    fn test_abr_slot_info_legacy_misc_partition() {
+        let storage = create_storage_legacy_names();
+        let mut ops = create_gbl_ops(&storage);
+
+        mark_slot_active(&mut GblAbrOps(&mut ops), SlotIndex::B).unwrap();
+        assert_eq!(abr_current_slot(&mut ops).unwrap().suffix.as_char(), 'b');
+    }
+
+    #[test]
+    fn test_abr_slot_info_missing_partition_error() {
+        let storage = FakeGblOpsStorage::default();
+        let mut ops = create_gbl_ops(&storage);
+
+        assert!(matches!(abr_slot_info(&mut ops, SlotIndex::A), Err(Error::AbrError(_))));
+        assert!(matches!(abr_current_slot(&mut ops), Err(Error::AbrError(_))));
     }
 }
