@@ -86,6 +86,12 @@ impl TryFrom<char> for Suffix {
     }
 }
 
+impl From<abr::SlotIndex> for Suffix {
+    fn from(slot: abr::SlotIndex) -> Self {
+        Self(char::from(slot))
+    }
+}
+
 /// Slot metadata describing why that slot is unbootable.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum UnbootableReason {
@@ -104,6 +110,17 @@ pub enum UnbootableReason {
     /// This slot has failed a verification check as part of
     /// Android Verified Boot.
     VerificationFailure,
+}
+
+impl From<abr::UnbootableReason> for UnbootableReason {
+    fn from(reason: abr::UnbootableReason) -> Self {
+        match reason {
+            abr::UnbootableReason::NoMoreTries => Self::NoMoreTries,
+            abr::UnbootableReason::OsRequested => Self::UserRequested,
+            abr::UnbootableReason::VerificationFailure => Self::VerificationFailure,
+            abr::UnbootableReason::None | abr::UnbootableReason::Unknown(_) => Self::Unknown,
+        }
+    }
 }
 
 /// Describes whether a slot has successfully booted and, if not,
@@ -125,6 +142,16 @@ pub enum Bootability {
 impl Default for Bootability {
     fn default() -> Self {
         Self::Retriable(7u8.into())
+    }
+}
+
+impl From<abr::SlotState> for Bootability {
+    fn from(state: abr::SlotState) -> Self {
+        match state {
+            abr::SlotState::Successful => Self::Successful(0u8.into()),
+            abr::SlotState::Bootable(tries) => Self::Retriable(tries.into()),
+            abr::SlotState::Unbootable(reason) => Self::Unbootable(reason.into()),
+        }
     }
 }
 
@@ -174,5 +201,49 @@ mod test {
         assert_eq!(slotted_part("boot", Some(slot('a').suffix)).as_ref(), "boot_a");
         assert_eq!(slotted_part("boot", Some(slot('b').suffix)).as_ref(), "boot_b");
         assert_eq!(slotted_part("boot", None).as_ref(), "boot");
+    }
+
+    #[test]
+    fn test_suffix_from_abr_slot_index() {
+        assert_eq!(Suffix::from(abr::SlotIndex::A), Suffix('a'));
+        assert_eq!(Suffix::from(abr::SlotIndex::B), Suffix('b'));
+        assert_eq!(Suffix::from(abr::SlotIndex::R), Suffix('r'));
+    }
+
+    #[test]
+    fn test_unbootable_reason_from_abr() {
+        assert_eq!(
+            UnbootableReason::from(abr::UnbootableReason::NoMoreTries),
+            UnbootableReason::NoMoreTries
+        );
+        assert_eq!(
+            UnbootableReason::from(abr::UnbootableReason::OsRequested),
+            UnbootableReason::UserRequested
+        );
+        assert_eq!(
+            UnbootableReason::from(abr::UnbootableReason::VerificationFailure),
+            UnbootableReason::VerificationFailure
+        );
+        assert_eq!(UnbootableReason::from(abr::UnbootableReason::None), UnbootableReason::Unknown);
+        assert_eq!(
+            UnbootableReason::from(abr::UnbootableReason::Unknown(99)),
+            UnbootableReason::Unknown
+        );
+    }
+
+    #[test]
+    fn test_bootability_from_abr_slot_state() {
+        assert_eq!(
+            Bootability::from(abr::SlotState::Successful),
+            Bootability::Successful(0u8.into())
+        );
+        assert_eq!(
+            Bootability::from(abr::SlotState::Bootable(5)),
+            Bootability::Retriable(5u8.into())
+        );
+        assert_eq!(
+            Bootability::from(abr::SlotState::Unbootable(abr::UnbootableReason::OsRequested)),
+            Bootability::Unbootable(UnbootableReason::UserRequested)
+        );
     }
 }
