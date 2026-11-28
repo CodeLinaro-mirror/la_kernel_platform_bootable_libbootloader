@@ -58,7 +58,9 @@ class GblSigntoolTest(unittest.TestCase):
     Gblsigntool('info', TEST_EFI_PATH)
 
   def testInfo_withTail_success(self):
-    with tmp_appended_tail(TEST_EFI_PATH) as test_efi_with_tail:
+    with tmp_wrapped_image(
+        TEST_EFI_PATH, tail=b'\x00' * 4 * 4096
+    ) as test_efi_with_tail:
       Gblsigntool('info', test_efi_with_tail)
 
   def testInfo_notPEImage_failure(self):
@@ -92,7 +94,9 @@ class GblSigntoolTest(unittest.TestCase):
     Gblsigntool('verify', TEST_EFI_PATH)
 
   def testVerify_withTail_success(self):
-    with tmp_appended_tail(TEST_EFI_PATH) as test_efi_with_tail:
+    with tmp_wrapped_image(
+        TEST_EFI_PATH, tail=b'\x00' * 4 * 4096
+    ) as test_efi_with_tail:
       Gblsigntool('verify', test_efi_with_tail)
 
   def testVerify_withWinCertificateAfterAvbFooter_success(self):
@@ -178,17 +182,64 @@ class GblSigntoolTest(unittest.TestCase):
       for signed_efi in unpack_signed_dir.glob('gbl*.efi'):
         Gblsigntool('verify', signed_efi, '--key', TEST_PUBKEY_PATH)
 
+  def testDig_offset0_success(self):
+    with tempfile.TemporaryDirectory() as temp_dir:
+      dug_efi = Path(temp_dir) / 'dug.efi'
+      Gblsigntool('dig', TEST_EFI_PATH, '-o', dug_efi)
+      self.assertEqual(dug_efi.read_bytes(), TEST_EFI_PATH.read_bytes())
+
+  def testDig_512AlignedHeaderWithDecoyMZ_success(self):
+    # Prepend a 512-byte vendor header starting with decoy DOS magic "MZ".
+    header = b'MZ' + b'\x00' * 510
+    tail = b'\x00' * 4 * 4096
+    with (
+        tmp_wrapped_image(TEST_EFI_PATH, header=header, tail=tail) as raw_img,
+        tempfile.TemporaryDirectory() as temp_dir,
+    ):
+      dug_efi = Path(temp_dir) / 'dug.efi'
+      Gblsigntool('dig', raw_img, '-o', dug_efi)
+      self.assertEqual(dug_efi.read_bytes(), TEST_EFI_PATH.read_bytes() + tail)
+
+  def testDig_20KiBHeader_success(self):
+    header = b'\x5a' * (20 * 1024)
+    tail = b'\x00' * 8 * 4096
+    with (
+        tmp_wrapped_image(TEST_EFI_PATH, header=header, tail=tail) as raw_img,
+        tempfile.TemporaryDirectory() as temp_dir,
+    ):
+      dug_efi = Path(temp_dir) / 'dug.efi'
+      Gblsigntool('dig', raw_img, '-o', dug_efi)
+      self.assertEqual(dug_efi.read_bytes(), TEST_EFI_PATH.read_bytes() + tail)
+
+  def testDig_unalignedHeader_failure(self):
+    with (
+        tmp_wrapped_image(TEST_EFI_PATH, header=b'\x00' * 256) as raw_img,
+        tempfile.TemporaryDirectory() as temp_dir,
+    ):
+      dug_efi = Path(temp_dir) / 'dug.efi'
+      with self.assertRaises(subprocess.CalledProcessError):
+        Gblsigntool('dig', raw_img, '-o', dug_efi)
+
+  def testDig_notPEImage_failure(self):
+    with tempfile.TemporaryDirectory() as temp_dir:
+      regular_file = Path(temp_dir) / 'regular_file'
+      regular_file.write_bytes(b'blah' * 1000)
+      dug_efi = Path(temp_dir) / 'dug.efi'
+      with self.assertRaises(subprocess.CalledProcessError):
+        Gblsigntool('dig', regular_file, '-o', dug_efi)
+
 
 @contextmanager
-def tmp_appended_tail(path):
+def tmp_wrapped_image(path, header=b'', tail=b''):
   with tempfile.TemporaryDirectory() as temp_dir:
-    appended_path = Path(temp_dir) / path.name
+    wrapped_path = Path(temp_dir) / path.name
     with open(path, 'rb') as f:
       content = f.read()
-    with open(appended_path, 'wb') as f:
+    with open(wrapped_path, 'wb') as f:
+      f.write(header)
       f.write(content)
-      f.write(b'\x00' * 4 * 4096)
-    yield appended_path
+      f.write(tail)
+    yield wrapped_path
 
 
 @contextmanager

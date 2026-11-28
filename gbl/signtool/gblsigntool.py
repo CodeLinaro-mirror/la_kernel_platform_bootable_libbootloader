@@ -38,6 +38,7 @@ IMAGE_NT_OPTIONAL_HDR64_MAGIC = 0x020B
 
 SIZEOF_IMAGE_DOS_HEADER = 64
 SIZEOF_IMAGE_PE_HEADER = 24
+SIZEOF_IMAGE_SECTION_HEADER = 40
 
 OFFSET_E_LFANEW = 0x3C
 
@@ -57,6 +58,7 @@ OFFSET_SECTION_HEADER_POINTER_TO_RAW_DATA = 20
 CERTIFICATE_TABLE_IDX = 4
 
 BLOCK_SIZE = 4096
+DIG_BLOCK_SIZE = 512
 
 
 def align_up(num, align):
@@ -136,6 +138,9 @@ class OptionalHeader:
   def __init__(self, buf):
     self._buf = buf
 
+    if len(self._buf) < 2:
+      raise PEError('Image size is too small for a PE Optional header')
+
     magic = unpack_word(self._buf, 0)
     if magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC:
       self._pe_plus = False
@@ -144,11 +149,18 @@ class OptionalHeader:
     else:
       raise PEError(f'Unexpected PE Optional header magic: 0x{magic:04X}')
 
+    if len(self._buf) < self.data_entry_offset(self.number_of_data_entries()):
+      raise PEError(
+          'Image size is too small for PE Optional header data directories'
+      )
+
   def number_of_data_entries(self):
     if self._pe_plus:
       offset = OFFSET_OPTIONAL_HDR64_NUMBER_OF_RVA_AND_SIZES
     else:
       offset = OFFSET_OPTIONAL_HDR32_NUMBER_OF_RVA_AND_SIZES
+    if len(self._buf) < offset + 4:
+      raise PEError('Image size is too small for a PE Optional header')
     return unpack_dword(self._buf, offset)
 
   def data_entry_offset(self, idx):
@@ -172,6 +184,8 @@ class PEImage:
 
     self._dos_header = DOSHeader(self._buf)
     self._pe_header_offset = self._dos_header.e_lfanew()
+    if self._pe_header_offset < SIZEOF_IMAGE_DOS_HEADER:
+      raise PEError(f'Invalid PE header offset: {self._pe_header_offset}')
     self._optional_header_offset = (
         self._pe_header_offset + SIZEOF_IMAGE_PE_HEADER
     )
@@ -183,10 +197,22 @@ class PEImage:
         self._optional_header_offset + self._pe_header.size_of_optional_header()
     )
     self._optional_header = OptionalHeader(
-        self._buf[self._optional_header_offset :]
+        self._buf[self._optional_header_offset : self._section_headers_offset]
     )
     if self._optional_header.number_of_data_entries() < 5:
       raise PEError('PE Optional header data directories table is too small')
+    if self._pe_header.number_of_sections() == 0:
+      raise PEError('PE image has no sections')
+    section_table_end = (
+        self._section_headers_offset
+        + self._pe_header.number_of_sections() * SIZEOF_IMAGE_SECTION_HEADER
+    )
+    size_of_headers = self._optional_header.size_of_headers()
+    if not section_table_end <= size_of_headers <= len(self._buf):
+      raise PEError('Invalid PE headers size')
+    for start, end in self._section_offsets():
+      if end > len(self._buf) or (start != end and start < size_of_headers):
+        raise PEError('PE section raw data is out of bounds')
 
   def erase_existing_win_certificates(self):
     offset, size = self._optional_header.data_entry(CERTIFICATE_TABLE_IDX)
@@ -254,7 +280,7 @@ class PEImage:
   def _section_offsets(self):
     """Yields (start, end) for each section."""
     for idx in range(self._pe_header.number_of_sections()):
-      off = self._section_headers_offset + idx * 40
+      off = self._section_headers_offset + idx * SIZEOF_IMAGE_SECTION_HEADER
       size = unpack_dword(
           self._buf, off + OFFSET_SECTION_HEADER_SIZE_OF_RAW_DATA
       )
@@ -293,6 +319,25 @@ class PEImage:
     for begin, end in regions:
       hasher.update(self._buf[begin:end])
     return hasher.hexdigest()
+
+
+def gbl_dig(args):
+  """Excavates a 512-byte-aligned PE/COFF image from an input image."""
+  with open(args.input_image, 'rb') as f:
+    input_bytes = f.read()
+
+  with memoryview(input_bytes) as view:
+    for offset in range(0, len(view), DIG_BLOCK_SIZE):
+      try:
+        PEImage(view[offset:])
+      except PEError:
+        continue
+      print(f'Found PE image at offset: {offset}')
+      with open(args.output, 'wb') as f:
+        f.write(view[offset:])
+      return
+
+  raise PEError('No valid PE image found')
 
 
 def gbl_info(args):
@@ -431,6 +476,17 @@ def flatten_args(raw_args):
 def main():
   parser = ArgumentParser()
   subcommands = parser.add_subparsers(required=True, title='subcommands')
+
+  dig_command = subcommands.add_parser(
+      'dig', help='excavate a GBL image'
+  )
+  dig_command.add_argument(
+      'input_image', metavar='INPUT_IMAGE', help='input image'
+  )
+  dig_command.add_argument(
+      '-o', '--output', required=True, help='output file name'
+  )
+  dig_command.set_defaults(func=gbl_dig)
 
   info_command = subcommands.add_parser(
       'info', help='show info about a GBL image'
