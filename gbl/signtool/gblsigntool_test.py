@@ -18,6 +18,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,17 @@ TEST_PUBKEY_PATH = GetResource('testdata', 'testkey_RSA4096_pub.pem')
 # These are originally testkey-signed by another key, _not_ the above key.
 TEST_EFI_PATH = GetResource('testdata', 'gbl_aarch64_prod.efi')
 TEST_IMG_ZIP_PATH = GetResource('testdata', 'gbl-img-13454081.zip')
+
+# PE/COFF header constants (source of truth: winnt.h)
+IMAGE_NT_OPTIONAL_HDR32_MAGIC = 0x010B
+IMAGE_NT_OPTIONAL_HDR64_MAGIC = 0x020B
+SIZEOF_IMAGE_PE_HEADER = 24
+OFFSET_E_LFANEW = 0x3C
+OFFSET_OPTIONAL_HDR_CHECKSUM = 64
+OFFSET_OPTIONAL_HDR32_DATA_DIRECTORY = 96
+OFFSET_OPTIONAL_HDR64_DATA_DIRECTORY = 112
+CERTIFICATE_TABLE_IDX = 4
+SIZEOF_DATA_DIRECTORY_ENTRY = 8
 
 
 class GblSigntoolTest(unittest.TestCase):
@@ -82,6 +94,20 @@ class GblSigntoolTest(unittest.TestCase):
   def testVerify_withTail_success(self):
     with tmp_appended_tail(TEST_EFI_PATH) as test_efi_with_tail:
       Gblsigntool('verify', test_efi_with_tail)
+
+  def testVerify_withWinCertificateAfterAvbFooter_success(self):
+    with (
+        tmp_with_win_certificate(TEST_EFI_PATH) as cert_efi,
+        tempfile.TemporaryDirectory() as temp_dir,
+    ):
+      Gblsigntool('info', cert_efi)
+      Gblsigntool('verify', cert_efi)
+
+      unsigned_efi = Path(temp_dir) / 'unsigned.efi'
+      Gblsigntool('remove', TEST_EFI_PATH, '-o', unsigned_efi)
+      removed_efi = Path(temp_dir) / 'removed.efi'
+      Gblsigntool('remove', cert_efi, '-o', removed_efi)
+      self.assertEqual(removed_efi.read_bytes(), unsigned_efi.read_bytes())
 
   def testVerify_pubkeyMismatch_failure(self):
     with self.assertRaises(subprocess.CalledProcessError):
@@ -163,6 +189,38 @@ def tmp_appended_tail(path):
       f.write(content)
       f.write(b'\x00' * 4 * 4096)
     yield appended_path
+
+
+@contextmanager
+def tmp_with_win_certificate(path):
+  """Appends a dummy WIN_CERTIFICATE after EOF and updates PE header fields."""
+  with tempfile.TemporaryDirectory() as temp_dir:
+    out_path = Path(temp_dir) / path.name
+    buf = bytearray(Path(path).read_bytes())
+    pe_offset = struct.unpack_from('<I', buf, OFFSET_E_LFANEW)[0]
+    opt_offset = pe_offset + SIZEOF_IMAGE_PE_HEADER
+    opt_magic = struct.unpack_from('<H', buf, opt_offset)[0]
+    if opt_magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC:
+      data_dir_offset = opt_offset + OFFSET_OPTIONAL_HDR64_DATA_DIRECTORY
+    elif opt_magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC:
+      data_dir_offset = opt_offset + OFFSET_OPTIONAL_HDR32_DATA_DIRECTORY
+    else:
+      raise AssertionError(
+          f'Unexpected optional header magic: 0x{opt_magic:04X}'
+      )
+    cert_dir_offset = (
+        data_dir_offset + CERTIFICATE_TABLE_IDX * SIZEOF_DATA_DIRECTORY_ENTRY
+    )
+
+    cert_offset = len(buf)
+    cert_size = 1024
+    struct.pack_into(
+        '<I', buf, opt_offset + OFFSET_OPTIONAL_HDR_CHECKSUM, 0x12345678
+    )
+    struct.pack_into('<II', buf, cert_dir_offset, cert_offset, cert_size)
+    buf.extend(b'\xab' * cert_size)
+    out_path.write_bytes(buf)
+    yield out_path
 
 
 if __name__ == '__main__':
