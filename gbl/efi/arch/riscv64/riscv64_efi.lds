@@ -59,9 +59,9 @@ SECTIONS
     *(.bss)
     *(.bss.*)
     *(COMMON)
+    . = ALIGN(4096);
   }
 
-  . = ALIGN(4096);
   .note.gnu.build-id : { *(.note.gnu.build-id) }
 
   /DISCARD/ : {
