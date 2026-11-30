@@ -742,7 +742,7 @@ pub(crate) mod test {
     #[test]
     fn test_build_pvmfw_data_region_aligned_to_kernel_page_size_4k() {
         const BIN_SIZE: usize = 0xc00;
-        let attrs = KernelAttributes { reserved_size: 0, page_size: 4 * KiB!(1) };
+        let attrs = KernelAttributes { raw_size: 0, reserved_size: 0, page_size: KiB!(4) };
         let mut out_pvmfw_buf = AlignedBuffer::new(0x100000, attrs.page_size);
         let used_bytes =
             build_test_pvmfw_data(&mut out_pvmfw_buf, BIN_SIZE, &attrs, &[][..]).unwrap();
@@ -754,7 +754,7 @@ pub(crate) mod test {
     #[test]
     fn test_build_pvmfw_data_region_aligned_to_kernel_page_size_16k() {
         const BIN_SIZE: usize = 0xc00;
-        let attrs = KernelAttributes { reserved_size: 0, page_size: 16 * KiB!(1) };
+        let attrs = KernelAttributes { raw_size: 0, reserved_size: 0, page_size: KiB!(16) };
         let mut out_pvmfw_buf = AlignedBuffer::new(0x100000, attrs.page_size);
         let used_bytes =
             build_test_pvmfw_data(&mut out_pvmfw_buf, BIN_SIZE, &attrs, &[][..]).unwrap();
@@ -764,7 +764,7 @@ pub(crate) mod test {
     #[test]
     fn test_build_pvmfw_data_region_invalid_alignment() {
         const BIN_SIZE: usize = 0xc00;
-        let attrs = KernelAttributes { reserved_size: 0, page_size: 4 * KiB!(1) };
+        let attrs = KernelAttributes { raw_size: 0, reserved_size: 0, page_size: KiB!(4) };
         let mut out_pvmfw_buf = AlignedBuffer::new(0x100000, attrs.page_size);
         let unaligned_buf = &mut out_pvmfw_buf[1..];
         let err = build_test_pvmfw_data(unaligned_buf, BIN_SIZE, &attrs, &[][..]).unwrap_err();
@@ -775,7 +775,7 @@ pub(crate) mod test {
     fn test_build_pvmfw_data_region_with_vmdtbo() {
         const BIN_SIZE: usize = 0x1000;
         let vmdtbo = [0xcd; 50];
-        let attrs = KernelAttributes { reserved_size: 0, page_size: 4 * KiB!(1) };
+        let attrs = KernelAttributes { raw_size: 0, reserved_size: 0, page_size: KiB!(4) };
         let mut out_pvmfw_buf = AlignedBuffer::new(0x100000, attrs.page_size);
         let total_sz =
             build_test_pvmfw_data(&mut out_pvmfw_buf, BIN_SIZE, &attrs, &vmdtbo).unwrap();
@@ -886,7 +886,7 @@ pub(crate) mod test {
     #[test]
     fn test_output_buffer_zeroized_on_build_pvmfw_data_region_failure() {
         const BIN_SIZE: usize = 0xc00;
-        let attrs = KernelAttributes { reserved_size: 0, page_size: 4 * KiB!(1) };
+        let attrs = KernelAttributes { raw_size: 0, reserved_size: 0, page_size: KiB!(4) };
         let mut out_pvmfw_buf = AlignedBuffer::new(0x100000, attrs.page_size);
         out_pvmfw_buf.fill(0x55);
 

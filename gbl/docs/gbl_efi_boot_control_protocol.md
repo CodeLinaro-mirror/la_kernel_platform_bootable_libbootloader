@@ -482,6 +482,12 @@ logic directly, without returning control to GBL. In this case, the firmware is
 responsible for calling `ExitBootServices()`. If the method returns, GBL
 proceeds with its default handoff logic.
 
+`Os->KernelSize` covers only the loaded kernel image (excluding trailing
+reserved space such as `.bss`). On architectures whose kernel header declares a
+runtime memory footprint (e.g., `image_size` on aarch64), GBL guarantees that at
+least `max(KernelSize, image_size)` bytes starting at `Os->Kernel` are reserved
+for kernel use.
+
 GBL guarantees that this method is always executed in the `TPL_APPLICATION`
 context.
 

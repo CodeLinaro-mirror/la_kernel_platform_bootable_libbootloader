@@ -319,7 +319,11 @@ General-purpose load buffer. Used for scratch data, for example:
 
 ##### GBL_EFI_BOOT_BUFFER_TYPE_KERNEL
 
-Memory for assembling the finalized kernel. Must be 2MB aligned.
+Memory for assembling the finalized kernel. Must satisfy all of the following:
+
+- 2MB aligned.
+- Large enough for the decompressed kernel image and its declared runtime
+  footprint (at least the kernel header's `image_size`).
 
 ##### GBL_EFI_BOOT_BUFFER_TYPE_RAMDISK
 

@@ -53,10 +53,11 @@ pub mod vboot;
 pub use vboot::{avb_verify_slot, PartitionsToVerify};
 
 pub(crate) mod kernel;
+pub use kernel::LoadedKernel;
 pub(crate) mod load;
 #[cfg(feature = "fuchsia")]
 pub(crate) use load::get_kernel;
-use load::{android_load_verified, kernel_load, pvmfw_load, ramdisk_load};
+use load::{android_load_verified, pvmfw_load, ramdisk_load};
 
 /// A helper to convert a bytes slice containing a null-terminated string to `str`
 fn cstr_bytes_to_str(data: &[u8]) -> core::result::Result<&str, Error> {
@@ -84,7 +85,7 @@ pub fn android_load_verify_fixup<'a, 'b>(
     slot: Option<Slot>,
     is_recovery: bool,
     boot_buffer: BootBuffer<'a>,
-) -> Result<(&'a [u8], &'a [u8], &'a [u8])> {
+) -> Result<(&'a [u8], &'a [u8], LoadedKernel<'a>)> {
     let BootBuffer { mut boot_items, kernel, ramdisk, fdt: fdt_load } = boot_buffer;
     let scratch = boot_items.split_unused();
 
@@ -167,7 +168,7 @@ pub fn android_load_verify_fixup<'a, 'b>(
 
     let images = android_load_verified(ops, slot, unlocked, is_recovery, &verify_data)?;
 
-    let (kernel, kernel_attrs) = kernel_load(images.kernel, kernel)?;
+    let kernel = LoadedKernel::load(images.kernel, kernel)?;
     let ramdisk_len = ramdisk_load(&images.ramdisks[..], ramdisk)?;
 
     // Updates bootconfig with AVB results and GBL metadata.
@@ -257,7 +258,7 @@ pub fn android_load_verify_fixup<'a, 'b>(
             ops,
             images.pvmfw,
             &mut pvmfw_buffer,
-            &kernel_attrs,
+            kernel.attributes(),
             &BootInfo::new(unlocked, is_recovery, status.color, &verify_data),
             vmdtbo,
         )?;
@@ -557,7 +558,7 @@ pub(crate) fn get_boot_slot<'a>(ops: &mut impl GblOps<'a>) -> Result<Option<Slot
 pub(crate) struct LoadedImages<'a> {
     pub(crate) ramdisk: &'a [u8],
     pub(crate) fdt: &'a [u8],
-    pub(crate) kernel: &'a [u8],
+    pub(crate) kernel: LoadedKernel<'a>,
 }
 
 /// Contains various boot buffers
@@ -634,12 +635,12 @@ fn paused_fastboot_continue_should_reboot() -> bool {
 ///   responsible for preparing the required inputs and calling the method in the closure. See
 ///   `GblFastbootEntry` for more details.
 ///
-/// On success, returns a tuple of slices corresponding to `(ramdisk, FDT, kernel, unused)`
+/// On success, returns a tuple corresponding to `(ramdisk, FDT, kernel, unused)`
 pub fn android_main<'a, 'b, G: GblOps<'a>>(
     ops: &mut G,
     mut boot_buffer: BootBuffer<'b>,
     mut run_fastboot: impl FnMut(GblFastbootEntry<'_, G>),
-) -> Result<(&'b [u8], &'b [u8], &'b [u8], &'b mut [u8])> {
+) -> Result<(&'b [u8], &'b [u8], LoadedKernel<'b>, &'b mut [u8])> {
     let boot_mode = match read_bootloader_message_to(ops, boot_buffer.scratch()) {
         Ok(bcb) => {
             let mode = bcb
@@ -726,7 +727,7 @@ pub fn android_main<'a, 'b, G: GblOps<'a>>(
                     |(ramdisk, fdt, kernel)| LoadedImageInfo::Android {
                         ramdisk: ramdisk.len(),
                         fdt: fdt.len(),
-                        kernel: kernel.len(),
+                        kernel: kernel.attributes().raw_size,
                     },
                 )
             })
@@ -768,7 +769,7 @@ pub fn android_main<'a, 'b, G: GblOps<'a>>(
 
     // Note: handle_loaded_os must be the last call in the boot flow, as the implementation
     // may take over control flow with firmware-specific HLOS handoff, so never return back.
-    match ops.handle_loaded_os(kernel, ramdisk, fdt) {
+    match ops.handle_loaded_os(kernel.raw(), ramdisk, fdt) {
         // Loaded OS handling is optional.
         Ok(_) | Err(Error::Unsupported) => {}
         #[cfg(feature = "gbl_dev")]
@@ -1294,7 +1295,7 @@ pub(crate) mod tests {
         let kernel_addr = boot_buffer.kernel.as_ptr();
         let (ramdisk, fdt, kernel) =
             android_load_verify_fixup(&mut ops, Some(slot), false, boot_buffer).unwrap();
-        assert_eq!(kernel, expected.images.kernel);
+        assert_eq!(kernel.raw(), expected.images.kernel);
         check_ramdisk(ramdisk, expected.images.ramdisk, expected.bootconfig);
         assert_eq!(ramdisk.as_ptr(), ramdisk_addr);
         assert_eq!(fdt.as_ptr(), fdt_addr);
@@ -2231,7 +2232,7 @@ pub(crate) mod tests {
         ]
         .concat();
         check_ramdisk(ramdisk, expected_ramdisk, &expected_bootconfig);
-        assert_eq!(kernel, read_test_data("android/kernel_a.img"));
+        assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
 
         // sync_partition_buffer is called and can affect fixup.
         let fdt = Fdt::new(fdt).unwrap();
@@ -2298,7 +2299,7 @@ pub(crate) mod tests {
         let mut buffers = TestBootBuffer::new();
         let (_, _, kernel) =
             android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
-        assert_eq!(kernel, read_test_data("android/kernel_a.img"));
+        assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
     }
 
     #[test]
@@ -2330,7 +2331,7 @@ pub(crate) mod tests {
         let mut buffers = TestBootBuffer::new();
         let (_, _, kernel) =
             android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
-        assert_eq!(kernel, read_test_data("android/kernel_a.img"));
+        assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
     }
 
     /// Helper for checking V2 image loaded from slot A and in normal mode.
@@ -2436,7 +2437,7 @@ pub(crate) mod tests {
         let mut buffers = TestBootBuffer::new();
         let (ramdisk, _, kernel) =
             android_load_verify_fixup(&mut ops, Some(slot('a')), true, buffers.get()).unwrap();
-        checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel)
+        checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel.raw())
     }
 
     #[test]
@@ -2618,7 +2619,7 @@ pub(crate) mod tests {
         let mut ops = default_test_gbl_ops(&storage);
         let mut buffers = TestBootBuffer::new();
         let (ramdisk, _, kernel, _) = android_main(&mut ops, buffers.get(), |_| {}).unwrap();
-        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel)
+        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel.raw())
     }
 
     #[test]
@@ -2635,7 +2636,7 @@ pub(crate) mod tests {
 
         let bcb = read_bootloader_message(&mut ops).unwrap();
         assert_eq!(bcb.boot_mode(), Ok(AndroidBootMode::Recovery));
-        checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel)
+        checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel.raw())
     }
 
     /// Helper for checking V2 image loaded from slot B and in normal mode.
@@ -2690,7 +2691,7 @@ pub(crate) mod tests {
         let mut ops = default_test_gbl_ops(&storage);
         let mut buffers = TestBootBuffer::new();
         let (ramdisk, _, kernel, _) = android_main(&mut ops, buffers.get(), |_| {}).unwrap();
-        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel)
+        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel.raw())
     }
 
     #[test]
@@ -2705,7 +2706,7 @@ pub(crate) mod tests {
 
         let mut buffers = TestBootBuffer::new();
         let (ramdisk, _, kernel, _) = android_main(&mut ops, buffers.get(), |_| {}).unwrap();
-        checks_loaded_v2_slot_b_normal_mode(ramdisk, kernel)
+        checks_loaded_v2_slot_b_normal_mode(ramdisk, kernel.raw())
     }
 
     #[test]
@@ -2720,7 +2721,7 @@ pub(crate) mod tests {
         ops.current_slot = Some(Err(Error::Unsupported));
         let mut buffers = TestBootBuffer::new();
         let (ramdisk, _, kernel, _) = android_main(&mut ops, buffers.get(), |_| {}).unwrap();
-        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel)
+        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel.raw())
     }
 
     /// Helper for testing that fastboot mode is triggered.
@@ -2741,7 +2742,7 @@ pub(crate) mod tests {
             listener.dump_transport_out_queue()
         );
 
-        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel);
+        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel.raw());
     }
 
     #[test]
@@ -2840,7 +2841,7 @@ pub(crate) mod tests {
         let mut buffers = TestBootBuffer::new();
 
         let (ramdisk, _, kernel, _) = android_main(&mut ops, buffers.get(), |_| {}).unwrap();
-        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel);
+        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel.raw());
     }
 
     #[test]
@@ -2864,7 +2865,7 @@ pub(crate) mod tests {
         let mut buffers = TestBootBuffer::new();
 
         let (ramdisk, _, kernel, _) = android_main(&mut ops, buffers.get(), |_| {}).unwrap();
-        checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel);
+        checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel.raw());
     }
 
     #[test]
@@ -2894,7 +2895,7 @@ pub(crate) mod tests {
         );
         let bcb = read_bootloader_message(&mut ops).unwrap();
         assert_eq!(bcb.boot_mode(), Ok(AndroidBootMode::Recovery));
-        checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel)
+        checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel.raw())
     }
 
     #[test]
@@ -2912,7 +2913,7 @@ pub(crate) mod tests {
 
         let bcb = read_bootloader_message(&mut ops).unwrap();
         assert_eq!(bcb.boot_mode(), Ok(AndroidBootMode::Normal));
-        checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel)
+        checks_loaded_v2_slot_a_recovery_mode(ramdisk, kernel.raw())
     }
 
     #[test]
@@ -2952,7 +2953,7 @@ pub(crate) mod tests {
             listener.dump_transport_out_queue()
         );
 
-        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel);
+        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel.raw());
         assert_eq!(Fdt::new(fdt).unwrap().size().unwrap(), fdt.len());
         assert_eq!(ramdisk.as_ptr(), ramdisk_addr);
         assert_eq!(fdt.as_ptr(), fdt_addr);
@@ -3032,7 +3033,7 @@ pub(crate) mod tests {
             listener.dump_transport_out_queue()
         );
 
-        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel);
+        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel.raw());
 
         assert_eq!(
             traces,
@@ -3098,7 +3099,7 @@ pub(crate) mod tests {
             listener.dump_transport_out_queue()
         );
 
-        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel);
+        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel.raw());
 
         assert_eq!(
             traces,
@@ -3157,7 +3158,7 @@ pub(crate) mod tests {
             &read_test_data("android/generic_ramdisk_a.img"),
             &expected_bootconfig,
         );
-        assert_eq!(kernel, read_test_data("android/kernel_a.img"));
+        assert_eq!(kernel.raw(), read_test_data("android/kernel_a.img"));
 
         let fdt = Fdt::new(fdt).unwrap();
         from_utf8(fdt.get_property("/chosen", c"bootargs").unwrap())
@@ -3194,7 +3195,7 @@ pub(crate) mod tests {
         })
         .unwrap();
 
-        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel);
+        checks_loaded_v2_slot_a_normal_mode(ramdisk, kernel.raw());
         let fdt = Fdt::new(fdt).unwrap();
         assert!(from_utf8(fdt.get_property("/chosen", c"bootargs").unwrap())
             .unwrap()
@@ -3342,7 +3343,7 @@ pub(crate) mod tests {
         match cfg!(feature = "gbl_dev") {
             true => {
                 let (ramdisk, _, kernel, _) = res.unwrap();
-                checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel);
+                checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel.raw());
             }
             false => assert_eq!(res.unwrap_err(), Error::Aborted.into()),
         }
@@ -3495,7 +3496,7 @@ pub(crate) mod tests {
         })
         .unwrap();
 
-        checks_loaded_v2_slot_b_unlocked_mode(ramdisk, kernel);
+        checks_loaded_v2_slot_b_unlocked_mode(ramdisk, kernel.raw());
     }
 
     #[test]
@@ -3513,7 +3514,7 @@ pub(crate) mod tests {
         let r = android_main(&mut ops, buffers.get(), |_| {});
         if cfg!(feature = "gbl_dev") {
             let (ramdisk, _, kernel, _) = r.unwrap();
-            checks_loaded_v2_slotless_normal_mode(ramdisk, kernel);
+            checks_loaded_v2_slotless_normal_mode(ramdisk, kernel.raw());
         } else {
             assert_eq!(r.unwrap_err(), liberror::Error::Unsupported.into());
         }
