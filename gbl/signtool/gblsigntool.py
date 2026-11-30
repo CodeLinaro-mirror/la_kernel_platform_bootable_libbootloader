@@ -59,6 +59,7 @@ CERTIFICATE_TABLE_IDX = 4
 
 BLOCK_SIZE = 4096
 DIG_BLOCK_SIZE = 512
+DIG_MAX_SCAN_SIZE = 64 * 1024
 
 
 def align_up(num, align):
@@ -322,12 +323,13 @@ class PEImage:
 
 
 def gbl_dig(args):
-  """Excavates a 512-byte-aligned PE/COFF image from an input image."""
+  """Excavates a 512-byte-aligned PE/COFF image within the first 64 KiB."""
   with open(args.input_image, 'rb') as f:
     input_bytes = f.read()
 
   with memoryview(input_bytes) as view:
-    for offset in range(0, len(view), DIG_BLOCK_SIZE):
+    scan_limit = min(len(view), DIG_MAX_SCAN_SIZE)
+    for offset in range(0, scan_limit, DIG_BLOCK_SIZE):
       try:
         PEImage(view[offset:])
       except PEError:
