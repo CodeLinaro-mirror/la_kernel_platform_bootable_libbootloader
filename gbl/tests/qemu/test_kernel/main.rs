@@ -17,7 +17,11 @@
 #![no_std]
 #![no_main]
 
+#[cfg(target_arch = "aarch64")]
+use boot::aarch64::{current_el, ExceptionLevel};
 use bootparams::bootconfig::extract_bootconfig;
+#[cfg(target_arch = "aarch64")]
+use core::arch::asm;
 use core::{
     alloc::{GlobalAlloc, Layout},
     slice::from_raw_parts,
@@ -89,6 +93,9 @@ pub extern "C" fn gbl_ubsan_trap() -> ! {
 #[no_mangle]
 pub unsafe extern "C" fn kernel_main(boot_arg: *const u8) -> ! {
     semihosting::println!("GBL Custom Kernel loaded and self-relocated successfully from Rust!");
+
+    #[cfg(target_arch = "aarch64")]
+    assert_pac_disabled();
 
     // For now we don't expect boot_arg to be null.
     assert!(!boot_arg.is_null(), "Kernel boot argument is null");
@@ -176,6 +183,28 @@ pub unsafe extern "C" fn kernel_main(boot_arg: *const u8) -> ! {
         // Terminate QEMU cleanly via libsemihosting
         semihosting::shutdown(0);
     }
+}
+
+/// Verifies that Pointer Authentication (PAC) is disabled in `SCTLR_ELx` at kernel entry.
+#[cfg(target_arch = "aarch64")]
+fn assert_pac_disabled() {
+    // EnIA (bit 31), EnIB (bit 30), EnDA (bit 27), EnDB (bit 13).
+    const SCTLR_PAC_BITS: u64 = (1 << 31) | (1 << 30) | (1 << 27) | (1 << 13);
+    let sctlr: u64;
+    // SAFETY: Reading `SCTLR_EL1` or `SCTLR_EL2` according to `current_el()` is side-effect free
+    // and valid at the corresponding exception level.
+    unsafe {
+        match current_el() {
+            ExceptionLevel::EL1 => asm!("mrs {}, sctlr_el1", out(reg) sctlr),
+            ExceptionLevel::EL2 => asm!("mrs {}, sctlr_el2", out(reg) sctlr),
+            el => panic!("Unexpected exception level at kernel entry: {el:?}"),
+        }
+    }
+    assert_eq!(
+        sctlr & SCTLR_PAC_BITS,
+        0,
+        "PAC bits should be disabled in SCTLR_ELx before jumping to kernel (sctlr={sctlr:#x})"
+    );
 }
 
 /// Returns the pvmfw configuration data from the region described by

@@ -63,7 +63,7 @@ fn flush_cache_by_set_way() {
     unsafe { dcsw_op_all(1) };
 }
 
-/// Disable cache, MMU and jump to the given kernel address with arguments.
+/// Disable cache, MMU, PAC and jump to the given kernel address with arguments.
 ///
 /// # Args
 ///
