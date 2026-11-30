@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 
 package(
@@ -20,47 +19,19 @@ package(
 )
 
 py_binary(
-    name = "gblsigntool_py",
+    name = "gblsigntool",
     srcs = ["gblsigntool.py"],
     main = "gblsigntool.py",
-    visibility = ["@gbl//efi:__subpackages__"],
-    deps = ["@avb//:libavbtool"],
-)
-
-filegroup(
-    name = "gblsigntool_zip",
-    srcs = [":gblsigntool_py"],
-    output_group = "python_zip_file",
-)
-
-genrule(
-    name = "gblsigntool_executable",
-    srcs = [":gblsigntool_zip"],
-    outs = ["gblsigntool"],
-    cmd = """
-cat -<<'PRELUDE' $(SRCS) > $(OUTS)
-#!/bin/bash
-unset PYTHONPATH RUNFILES_DIR RUNFILES_MANIFEST_FILE
-exec python3 "$$0" "$$@"
-PRELUDE
-    """,
-    executable = True,
     visibility = ["//visibility:public"],
+    deps = ["@avb//:libavbtool"],
 )
 
 py_test(
     name = "gblsigntool_test",
     srcs = ["gblsigntool_test.py"],
     data = [
-        ":gblsigntool_executable",
+        ":gblsigntool",
         "//signtool/testdata",
     ],
     visibility = ["//visibility:public"],
-)
-
-pkg_files(
-    name = "gblsigntool_dist_files",
-    srcs = [":gblsigntool_executable"],
-    attributes = pkg_attributes(mode = "0755"),
-    visibility = ["//efi:__pkg__"],
 )

@@ -206,12 +206,12 @@ genrule(
     name = "gbl_efi_testkey",
     srcs = [":gbl_efi"],
     outs = ["testkey_signed/gbl.efi"],
-    cmd = "$(execpath @gbl//signtool:gblsigntool_py) sign $(SRCS) -o $(OUTS)" +
+    cmd = "$(execpath @gbl//signtool:gblsigntool) sign $(SRCS) -o $(OUTS)" +
           " --avbtool_args '--key $(execpath @gbl//signtool/testkeys:testkey_RSA4096)'" +
           " --avbtool_args '--algorithm SHA256_RSA4096'" +
           " --avbtool_args '--prop testkey:true'",
     tools = [
-        "@gbl//signtool:gblsigntool_py",
+        "@gbl//signtool:gblsigntool",
         "@gbl//signtool/testkeys:testkey_RSA4096",
     ],
 )
@@ -449,7 +449,6 @@ pkg_install(
     name = "gbl_efi_dist",
     srcs = [
         ":gbl_efi_dist_files",
-        "//signtool:gblsigntool_dist_files",
     ],
     destdir = "out/gbl_efi/",
 )
