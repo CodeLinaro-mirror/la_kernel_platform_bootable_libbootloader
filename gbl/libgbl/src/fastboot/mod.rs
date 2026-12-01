@@ -108,6 +108,10 @@ pub use fastboot::{TcpStream, Transport};
 pub(crate) mod boot_items;
 use boot_items::{BootItem, BootItemContainer};
 
+mod buffers;
+pub use buffers::FastbootDownloadBuffers;
+pub(crate) use buffers::MAX_FILL_CHUNK_SIZE;
+
 /// Reserved name for indicating flashing GPT.
 const FLASH_GPT_PART: &str = "gpt";
 
@@ -117,12 +121,6 @@ const SUPER_PARTITION: &str = "super";
 /// Maximum number of partitions for `MultiPartitionIo` in the fastboot context.
 /// This is determined by the maximum number slots supported.
 const MAX_IO_PARTS: usize = 2;
-
-/// Maximum number of bytes of a buffer that a fill task fills with its pattern and then writes
-/// repeatedly. Filling a whole download buffer (hundreds of MiB) would cost tens of milliseconds
-/// of CPU time per `stream-fill`, while an 8 MiB chunk initializes in well under a millisecond and
-/// amortizes synchronous block write overhead across large transfers.
-pub(crate) const MAX_FILL_CHUNK_SIZE: usize = MiB!(8);
 
 /// Number of bytes hashed between yields when computing the CRC32 of downloaded data.
 ///
