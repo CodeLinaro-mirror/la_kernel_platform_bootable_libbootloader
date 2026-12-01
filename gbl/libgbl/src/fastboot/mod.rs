@@ -111,6 +111,7 @@ use boot_items::{BootItem, BootItemContainer};
 mod buffers;
 pub use buffers::FastbootDownloadBuffers;
 pub(crate) use buffers::MAX_FILL_CHUNK_SIZE;
+use buffers::{acquire_fill_backing, FillBuffer};
 
 /// Reserved name for indicating flashing GPT.
 const FLASH_GPT_PART: &str = "gpt";
@@ -240,7 +241,7 @@ async fn write_sync_chunked<B: BlockIo, P2: BufferPool>(
 }
 
 /// Represents the workload of a GBL Fastboot async task.
-enum TaskWorkload<'a, 'b, B: BlockIo, P2: BufferPool, P: BufferPool> {
+enum TaskWorkload<'a, 'b, 'f, B: BlockIo, P2: BufferPool, P: BufferPool> {
     /// Image flashing task. (partition io, downloaded data, data size)
     Flash(MultiPartitionIo<'a, B, P2, MAX_IO_PARTS, ReadWrite>, ScopedBuffer<'b, P>, usize),
     /// Streaming image flashing task (`stream-flash`). (partition io, downloaded data, data size,
@@ -258,9 +259,11 @@ enum TaskWorkload<'a, 'b, B: BlockIo, P2: BufferPool, P: BufferPool> {
     ),
     /// Sparse image flashing task. (partition io, downloaded data, data size)
     FlashSparse(MultiPartitionIo<'a, B, P2, MAX_IO_PARTS, ReadWrite>, ScopedBuffer<'b, P>, usize),
-    /// Fill a partition range with a 32 bit value. (partition io, buffer pool, value, state)
+    /// Fill a partition range with a 32 bit value. (partition io, dedicated fill buffer, fallback
+    /// buffer pool, value, state)
     Fill(
         MultiPartitionIo<'a, B, P2, MAX_IO_PARTS, ReadWrite>,
+        Option<&'b FillBuffer<'f>>,
         &'b Shared<P>,
         u32,
         Option<&'b Shared<AsyncTaskState>>,
@@ -270,7 +273,7 @@ enum TaskWorkload<'a, 'b, B: BlockIo, P2: BufferPool, P: BufferPool> {
     None,
 }
 
-impl<'a, 'b, B: BlockIo, P2: BufferPool, P: BufferPool> TaskWorkload<'a, 'b, B, P2, P> {
+impl<'a, 'b, 'f, B: BlockIo, P2: BufferPool, P: BufferPool> TaskWorkload<'a, 'b, 'f, B, P2, P> {
     /// Runs the task and returns the result, task will be reset to None.
     async fn run(&mut self, is_async_task: bool) -> Result<(), Error> {
         let res = match self {
@@ -279,15 +282,14 @@ impl<'a, 'b, B: BlockIo, P2: BufferPool, P: BufferPool> TaskWorkload<'a, 'b, B, 
                 write_sync_chunked(io, 0, &mut data[..*size], is_async_task, *state).await
             }
             Self::FlashSparse(io, data, size) => io.write_sparse(data, *size).await,
-            Self::Fill(io, pool, payload, state) => {
-                // Wait until earlier queued tasks have finished before taking a download buffer
-                // from `pool` so a `stream-fill` queued behind a `stream-flash` leaves the second
+            Self::Fill(io, fill, pool, payload, state) => {
+                // Wait until earlier queued tasks have finished so `stream-fill` preserves FIFO
+                // partition write ordering and, when falling back to `pool`, leaves the second
                 // pool buffer free for the next concurrent `download`.
                 while !state.is_none_or(|s| s.borrow().is_head_task()) {
                     yield_now().await;
                 }
-                let mut buffer =
-                    if let Some(buf) = pool.allocate() { buf } else { pool.allocate_async().await };
+                let mut buffer = acquire_fill_backing(*fill, pool).await;
                 let io_size = io.size_bytes();
 
                 // SAFETY: All bit values are valid for u32.
@@ -393,17 +395,17 @@ enum SnapshotMergeCancel {
 }
 
 /// Represents a GBL Fastboot async task.
-struct Task<'a, 'b, B: BlockIo, P2: BufferPool, P: BufferPool> {
-    workload: TaskWorkload<'a, 'b, B, P2, P>,
+struct Task<'a, 'b, 'f, B: BlockIo, P2: BufferPool, P: BufferPool> {
+    workload: TaskWorkload<'a, 'b, 'f, B, P2, P>,
     context: [u8; MAX_COMMAND_SIZE],
 }
 
-impl<'a, 'b, B: BlockIo, P2: BufferPool, P: BufferPool> Task<'a, 'b, B, P2, P> {
+impl<'a, 'b, 'f, B: BlockIo, P2: BufferPool, P: BufferPool> Task<'a, 'b, 'f, B, P2, P> {
     /// Creates a new instance with the given workload and context description callback.
     /// The context description is defined as a callback to support string formatting
     /// on a provided buffer.
     fn new(
-        workload: TaskWorkload<'a, 'b, B, P2, P>,
+        workload: TaskWorkload<'a, 'b, 'f, B, P2, P>,
         mut f: impl FnMut(&mut dyn Write) -> Result<(), core::fmt::Error>,
     ) -> Self {
         let mut s = Self { workload, context: [0u8; MAX_COMMAND_SIZE] };
@@ -435,7 +437,7 @@ impl<'a, 'b, B: BlockIo, P2: BufferPool, P: BufferPool> Task<'a, 'b, B, P2, P> {
     }
 }
 
-impl<'a, 'b, B: BlockIo, P2: BufferPool, P: BufferPool> Default for Task<'a, 'b, B, P2, P> {
+impl<'a, 'b, 'f, B: BlockIo, P2: BufferPool, P: BufferPool> Default for Task<'a, 'b, 'f, B, P2, P> {
     fn default() -> Self {
         // Creates a noop task. This is mainly used for type inference for inline declaration of
         // pre-allocated task pool.
@@ -558,6 +560,7 @@ pub(crate) enum ResolveMode {
 /// * `'b`: Lifetime for the buffer allocated by `P`.
 /// * `'c`: Lifetime of the pinned [Future]s in task container `task`.
 /// * `'d`: Lifetime of the borrowed `tasks` object.
+/// * `'f`: Backing slice lifetime of the optional dedicated [`FillBuffer`].
 ///
 /// # Generics
 ///
@@ -567,7 +570,7 @@ pub(crate) enum ResolveMode {
 /// * `P`: Type of `Self::buffer_pool` which implements [BufferPool].
 /// * `C`: Type of `Self::tasks` which implements [PinFutContainerTyped].
 /// * `F`: Type of [Future] stored by `Self::Tasks`.
-struct GblFastbootState<'a, 'b, 'c, 'd, B, P2, T, P, C, F>
+struct GblFastbootState<'a, 'b, 'c, 'd, 'f, B, P2, T, P, C, F>
 where
     B: BlockIo,
     P2: BufferPool,
@@ -578,11 +581,13 @@ where
     // from `gbl_ops` later because we need to establish to the compiler that the hidden type of
     // [BlockIo] in `GblDisk<Disk<impl BlockIO...>...>` returned by `gbl_ops.disks()` will be the
     // same as the [BlockIo] type (denoted as B) in the function pointer
-    // `task_mapper`: fn(Task<'a, 'b, B, P>) -> F`. Otherwise, compiler won't allow `fn flash()`
-    // to call `task_mapper` with a `Task` constructed from `GblDisk<Disk<impl BlockIO...>...>`.
+    // `task_mapper`: fn(Task<'a, 'b, 'f, B, P2, P>) -> F`. Otherwise, compiler won't allow
+    // `fn flash()` to call `task_mapper` with a `Task` constructed from
+    // `GblDisk<Disk<impl BlockIO...>...>`.
     disks: &'a [GblDisk<Disk<B, P2>, Gpt<T>>],
     buffer_pool: &'b Shared<P>,
-    task_mapper: fn(Task<'a, 'b, B, P2, P>) -> F,
+    fill_buffer: Option<&'b FillBuffer<'f>>,
+    task_mapper: fn(Task<'a, 'b, 'f, B, P2, P>) -> F,
     tasks: &'d Shared<C>,
     current_download_buffer: Option<ScopedBuffer<'b, P>>,
     current_download_size: usize,
@@ -621,8 +626,8 @@ struct GblFastboot<'d, G, S> {
 }
 
 // See definition of [GblFastboot] and [GblFastbootState] for docs on lifetimes and generics.
-impl<'a: 'c, 'b: 'c, 'c, 'd, G, B, P2, T, P, C, F>
-    GblFastboot<'d, G, GblFastbootState<'a, 'b, 'c, 'd, B, P2, T, P, C, F>>
+impl<'a: 'c, 'b: 'c, 'c, 'd, 'f: 'c, G, B, P2, T, P, C, F>
+    GblFastboot<'d, G, GblFastbootState<'a, 'b, 'c, 'd, 'f, B, P2, T, P, C, F>>
 where
     G: GblOps<'a>,
     B: BlockIo,
@@ -632,17 +637,33 @@ where
     C: PinFutContainerTyped<'c, F>,
     F: Future<Output = ()> + 'c,
 {
-    /// Creates a new [GblFastboot].
+    /// Creates a new [GblFastboot] without a dedicated fill buffer.
+    ///
+    /// Delegates to [`Self::new_with_fill`] with `fill_buffer = None`.
+    fn new(
+        gbl_ops: &'d mut G,
+        disks: &'a [GblDisk<Disk<B, P2>, Gpt<T>>],
+        task_mapper: fn(Task<'a, 'b, 'f, B, P2, P>) -> F,
+        tasks: &'d Shared<C>,
+        buffer_pool: &'b Shared<P>,
+        data: GblFbData<'b>,
+    ) -> Self {
+        Self::new_with_fill(gbl_ops, disks, task_mapper, tasks, buffer_pool, None, data)
+    }
+
+    /// Creates a new [GblFastboot] with an optional dedicated [`FillBuffer`].
     ///
     /// # Args
     ///
     /// * `gbl_ops`: An implementation of `GblOps`.
     /// * `disks`: The disk devices returned by `gbl_ops.disks()`. This is needed for expressing the
     ///   property that the hidden [BlockIo] type is the same as that in `task_mapper`.
-    /// * `task_mapper`: A function pointer that maps `Task<'a, 'b, G, B>` to the target [Future]
-    ///   type `F` for input to `PinFutContainerTyped<F>::add_with()`.
+    /// * `task_mapper`: A function pointer that maps `Task<'a, 'b, 'f, B, P2, P>` to the target
+    ///   [Future] type `F` for input to `PinFutContainerTyped<F>::add_with()`.
     /// * `tasks`: A shared instance of `PinFutContainerTyped<F>`.
     /// * `buffer_pool`: A shared instance of `BufferPool`.
+    /// * `fill_buffer`: An optional dedicated [`FillBuffer`] used by `stream-fill` tasks before
+    ///   falling back to `buffer_pool`.
     /// * `data`: Additional data provided to fastboot.
     ///
     /// The combination of `task_mapper` and `tasks` allows type `F`, which will be running the
@@ -652,12 +673,13 @@ where
     /// preallocated slice of anonymous future is to keep the type generic and pass in the
     /// anonymous future instance at the initialization callsite (aka defining use) and let compiler
     /// infer and propagate it.
-    fn new(
+    fn new_with_fill(
         gbl_ops: &'d mut G,
         disks: &'a [GblDisk<Disk<B, P2>, Gpt<T>>],
-        task_mapper: fn(Task<'a, 'b, B, P2, P>) -> F,
+        task_mapper: fn(Task<'a, 'b, 'f, B, P2, P>) -> F,
         tasks: &'d Shared<C>,
         buffer_pool: &'b Shared<P>,
+        fill_buffer: Option<&'b FillBuffer<'f>>,
         data: GblFbData<'b>,
     ) -> Self {
         let state = GblFastbootState {
@@ -665,6 +687,7 @@ where
             task_mapper,
             tasks,
             buffer_pool,
+            fill_buffer,
             current_download_buffer: None,
             current_download_size: 0,
             current_download_crc: None,
@@ -791,7 +814,8 @@ where
     }
 }
 
-impl<'a: 'c, 'b: 'c, 'c, 'd, B, P2, T, P, C, F> GblFastbootState<'a, 'b, 'c, 'd, B, P2, T, P, C, F>
+impl<'a: 'c, 'b: 'c, 'c, 'd, 'f: 'c, B, P2, T, P, C, F>
+    GblFastbootState<'a, 'b, 'c, 'd, 'f, B, P2, T, P, C, F>
 where
     B: BlockIo,
     P2: BufferPool,
@@ -1254,7 +1278,7 @@ where
     async fn schedule_task(
         &mut self,
         gbl_ops: &mut impl GblOps<'a>,
-        task: &mut Task<'a, 'b, B, P2, P>,
+        task: &mut Task<'a, 'b, 'f, B, P2, P>,
         snapshot_cancel: SnapshotMergeCancel,
         responder: &mut impl InfoSender,
     ) -> CommandResult<()> {
@@ -2081,8 +2105,8 @@ where
 }
 
 // See definition of [GblFastboot] and [GblFastbootState] for docs on lifetimes and generics.
-impl<'a: 'c, 'b: 'c, 'c, 'd, G, B, P2, T, P, C, F> FastbootImplementation
-    for GblFastboot<'d, G, GblFastbootState<'a, 'b, 'c, 'd, B, P2, T, P, C, F>>
+impl<'a: 'c, 'b: 'c, 'c, 'd, 'f: 'c, G, B, P2, T, P, C, F> FastbootImplementation
+    for GblFastboot<'d, G, GblFastbootState<'a, 'b, 'c, 'd, 'f, B, P2, T, P, C, F>>
 where
     G: GblOps<'a>,
     B: BlockIo,
@@ -2479,6 +2503,7 @@ where
                     Task::new(
                         TaskWorkload::Fill(
                             io,
+                            self.state.fill_buffer,
                             self.state.buffer_pool,
                             payload,
                             self.state.data.async_task_state,
@@ -2888,6 +2913,10 @@ where
 {
     /// Runs GBL fastboot with the given buffer pool, tasks container, and transports/tcp channels.
     ///
+    /// Unlike [`Self::run_with_buffers`], this does not carve a dedicated `stream-fill` buffer;
+    /// callers wanting automatic download/fill buffer partitioning should construct
+    /// [`FastbootDownloadBuffers`] and call [`Self::run_with_buffers`].
+    ///
     /// # Args
     ///
     /// * `buffer_pool`: An implementation of `BufferPool` wrapped in `Shared` for allocating
@@ -2919,12 +2948,47 @@ where
         self.ops
     }
 
+    /// Runs GBL fastboot with pre-partitioned [`FastbootDownloadBuffers`], the given task
+    /// container, and transports/TCP channels.
+    ///
+    /// Returns the user-defined `GblOps` on completion.
+    pub async fn run_with_buffers<'c: 'd, 'd>(
+        self,
+        buffers: &'c FastbootDownloadBuffers<'_>,
+        tasks: impl PinFutContainer<'d> + 'd,
+        transports: &mut [impl GblGenericTransport],
+        tcp: Option<impl GblTcpStream>,
+    ) -> &'b mut G
+    where
+        'a: 'd,
+        'b: 'd,
+    {
+        let data = GblFbData {
+            boot_buffer: self.boot_buffer,
+            load_result: self.load_result,
+            async_task_state: Some(self.async_task_state),
+        };
+        *self.result = run_gbl_fastboot_with_fill(
+            self.ops,
+            buffers.pool(),
+            buffers.fill(),
+            tasks,
+            transports,
+            tcp,
+            data,
+        )
+        .await;
+        self.ops
+    }
+
     /// Runs fastboot with N pre-allocated async worker tasks.
     ///
     /// Comparing to `Self::run()`, this API simplifies the input by handling the implementation of
     /// `BufferPool` and `PinFutContainer` internally. However it only supports up to N parallel
     /// tasks where N is determined at build time. The download buffer will be split into N chunks
-    /// evenly.
+    /// evenly without carving a dedicated `stream-fill` buffer, so `stream-fill` tasks share the
+    /// download pool. Callers wanting automatic download/fill buffer partitioning should construct
+    /// [`FastbootDownloadBuffers`] and call [`Self::run_with_buffers`].
     ///
     /// The choice of N depends on the level of parallelism the platform can support. For platform
     /// with `n` storage devices that can independently perform non-blocking IO, it will require
@@ -2985,9 +3049,34 @@ pub(crate) async fn run_gbl_fastboot<'a: 'c, 'b: 'c, 'c>(
     tcp: Option<impl GblTcpStream>,
     data: GblFbData<'b>,
 ) -> GblFastbootResult {
+    run_gbl_fastboot_with_fill(gbl_ops, buffer_pool, None, tasks, transports, tcp, data).await
+}
+
+/// Shared fastboot runner accepting an optional dedicated [`FillBuffer`].
+///
+/// Invoked directly by [`GblFastbootEntry::run_with_buffers`] (the production EFI entry path),
+/// while [`run_gbl_fastboot`] is a thin wrapper passing `None` for legacy, stack-allocated, and
+/// test callers.
+async fn run_gbl_fastboot_with_fill<'a: 'c, 'b: 'c, 'c, 'f: 'c>(
+    gbl_ops: &mut impl GblOps<'a>,
+    buffer_pool: &'b Shared<impl BufferPool>,
+    fill_buffer: Option<&'b FillBuffer<'f>>,
+    tasks: impl PinFutContainer<'c> + 'c,
+    transports: &mut [impl GblGenericTransport],
+    tcp: Option<impl GblTcpStream>,
+    data: GblFbData<'b>,
+) -> GblFastbootResult {
     let tasks = tasks.into();
     let disks = gbl_ops.disks();
-    let mut fb = GblFastboot::new(gbl_ops, disks, Task::run, &tasks, buffer_pool, data);
+    let mut fb = GblFastboot::new_with_fill(
+        gbl_ops,
+        disks,
+        Task::run,
+        &tasks,
+        buffer_pool,
+        fill_buffer,
+        data,
+    );
     fb.run(transports, tcp).await;
     fb.state.result
 }
@@ -11753,5 +11842,329 @@ pub(crate) mod test {
             [0x13579bdfu32; KiB!(16) / size_of::<u32>()].as_bytes()
         );
         assert_eq!(read_gpt_partition(&storage, "part_flash", KiB!(16)), flash_payload);
+    }
+
+    fn run_fastboot_with_buffers_session(
+        gbl_ops: &mut FakeGblOps<'_, '_>,
+        download: &mut [u8],
+        boot_buffer: BootBuffer<'_>,
+        inputs: &[&[u8]],
+    ) -> (SharedTestListener<'static>, GblFastbootResult) {
+        let (async_task_state, mut result) =
+            (Shared::from(AsyncTaskState::default()), GblFastbootResult::default());
+        let listener: SharedTestListener = Default::default();
+        for input in inputs {
+            listener.add_transport_input(input);
+        }
+        let entry = GblFastbootEntry {
+            ops: gbl_ops,
+            boot_buffer,
+            result: &mut result,
+            load_result: None,
+            async_task_state: &async_task_state,
+        };
+        let mut transports = [&listener];
+        let buffers = FastbootDownloadBuffers::new(download);
+        block_on(entry.run_with_buffers(
+            &buffers,
+            Vec::new(),
+            &mut transports,
+            None::<&SharedTestListener>,
+        ));
+        (listener, result)
+    }
+
+    fn run_single_slot_blocking_fastboot_session(
+        extra_partitions: &[(&str, usize)],
+        boot_buffer: BootBuffer<'_>,
+        inputs: &[&[u8]],
+    ) -> (FakeGblOpsStorage, SharedTestListener<'static>, GblFastbootResult) {
+        let storage = make_blocking_android_gpt_storage(extra_partitions);
+        let mut download = AlignedBuffer::new(MiB!(4), KiB!(4));
+        let mut gbl_ops = default_test_gbl_ops(&storage);
+        gbl_ops.current_slot = Some(Ok(0));
+        gbl_ops.avb_device_status.is_unlocked = true;
+        let (listener, result) =
+            run_fastboot_with_buffers_session(&mut gbl_ops, &mut download, boot_buffer, inputs);
+        drop(gbl_ops);
+        (storage, listener, result)
+    }
+
+    #[test]
+    fn test_run_with_buffers_dedicated_fill_allows_concurrent_downloads() {
+        // `24 MiB` bulk download buffer: `max-download-size == 0x800000`, active `stream-fill`
+        // (`80 MiB` = ten `8 MiB` chunks / `320` sliced `256 KiB` writes) uses the dedicated
+        // `8 MiB` fill buffer, leaving BOTH `8 MiB` download buffers free for concurrent
+        // `stream-flash` + `download` while `stream-fill` is still in flight.
+        let mut storage = FakeGblOpsStorage::default();
+        storage.0.push(
+            TestGblDisk::new_raw(
+                Disk::new_ram_alloc(512, 512, vec![0u8; MiB!(96)]).unwrap(),
+                c"part",
+            )
+            .unwrap(),
+        );
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        gbl_ops.avb_device_status.is_unlocked = true;
+        let (async_task_state, mut result) =
+            (Shared::from(AsyncTaskState::default()), GblFastbootResult::default());
+        let mut download = AlignedBuffer::new(MiB!(24), KiB!(4));
+        let listener: SharedTestListener = Default::default();
+
+        let mut squid_payload = vec![0x11u8; MiB!(8)];
+        squid_payload[..5].copy_from_slice(b"squid");
+        let squid_cmd =
+            format!("stream-flash:part:0x5000000:{:#x}", crc32fast::hash(&squid_payload));
+        let mut clam_payload = vec![0x22u8; MiB!(8)];
+        clam_payload[..4].copy_from_slice(b"clam");
+        let clam_cmd = format!("stream-flash:part:0x5800000:{:#x}", crc32fast::hash(&clam_payload));
+        for input in [
+            b"oem gbl-enable-async-task".as_slice(),
+            b"getvar:max-download-size",
+            b"stream-fill:part:0x0:0x5000000:0x13579bdf",
+            b"download:0x800000",
+            &squid_payload,
+            squid_cmd.as_bytes(),
+            b"download:0x800000",
+            &clam_payload,
+        ] {
+            listener.add_transport_input(input);
+        }
+
+        let part = storage[0].partition_io(None).unwrap();
+        let io = part.dev().io();
+        io.reset_accesses();
+
+        let entry = GblFastbootEntry {
+            ops: &mut gbl_ops,
+            boot_buffer: Default::default(),
+            result: &mut result,
+            load_result: None,
+            async_task_state: &async_task_state,
+        };
+        let mut transports = [SlicedTestListener(&listener)];
+        let buffers = FastbootDownloadBuffers::new(&mut download);
+        let mut fb_fut = pin!(entry.run_with_buffers(
+            &buffers,
+            Vec::new(),
+            &mut transports,
+            None::<&SharedTestListener>,
+        ));
+
+        let mut polls = 0;
+        let expected_mid = make_expected_transport_out(&[
+            b"OKAY",
+            b"OKAY0x800000",
+            b"INFOLaunched async task. Run \"oem gbl-sync-tasks\" to sync.",
+            b"OKAY",
+            b"DATA00800000",
+            b"OKAY",
+            b"OKAY",
+            b"DATA00800000",
+            b"OKAY",
+        ]);
+        while listener.transport_out_queue().len() < expected_mid.len() {
+            assert!(poll(&mut fb_fut).is_none());
+            polls += 1;
+            // Generous hang guard so a pool-contention stall fails fast instead of spinning.
+            assert!(
+                polls < 2000,
+                "second 8 MiB download stalled while stream-fill was active:\n{}",
+                listener.dump_transport_out_queue()
+            );
+        }
+        assert_eq!(listener.transport_out_queue(), expected_mid);
+        // Verify the `80 MiB / 256 KiB = 320`-slice fill started and remained in flight holding
+        // `FillBuffer` while both `8 MiB` download slots were exercised.
+        let mid_writes = io.num_writes();
+        assert!(
+            mid_writes > 0 && mid_writes < 320,
+            "expected stream-fill to still be in flight holding FillBuffer, got {mid_writes} writes"
+        );
+
+        for input in [clam_cmd.as_bytes(), b"oem gbl-sync-tasks", b"continue"] {
+            listener.add_transport_input(input);
+        }
+        block_on(fb_fut);
+
+        let disk = io.storage();
+        assert_eq!(
+            &disk.deref()[..MiB!(80)],
+            vec![0x13579bdfu32; MiB!(80) / size_of::<u32>()].as_bytes()
+        );
+        assert_eq!(&disk.deref()[MiB!(80)..MiB!(88)], squid_payload.as_slice());
+        assert_eq!(&disk.deref()[MiB!(88)..MiB!(96)], clam_payload.as_slice());
+    }
+
+    #[test]
+    fn test_run_with_buffers_uncarved_fill_falls_back_to_pool() {
+        // `16 MiB` bulk download buffer (`< 24 MiB`): no dedicated fill buffer is carved,
+        // `max-download-size == 0x800000`, and `stream-fill` falls back cleanly to the pool.
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"part", vec![0u8; KiB!(16)]);
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        gbl_ops.avb_device_status.is_unlocked = true;
+        let mut download = AlignedBuffer::new(MiB!(16), KiB!(4));
+        let mut whelk_payload = vec![0x33u8; KiB!(8)];
+        whelk_payload[..5].copy_from_slice(b"whelk");
+        let whelk_cmd = format!("stream-flash:part:0x2000:{:#x}", crc32fast::hash(&whelk_payload));
+        let (listener, _) = run_fastboot_with_buffers_session(
+            &mut gbl_ops,
+            &mut download,
+            Default::default(),
+            &[
+                b"getvar:max-download-size",
+                b"oem gbl-enable-async-task",
+                b"stream-fill:part:0x0:0x2000:0x2468ace0",
+                b"download:0x2000",
+                &whelk_payload,
+                whelk_cmd.as_bytes(),
+                b"oem gbl-sync-tasks",
+                b"continue",
+            ],
+        );
+        assert_eq!(listener.transport_out_queue()[0], b"OKAY0x800000");
+        let part = storage[0].partition_io(None).unwrap();
+        let disk = part.dev().io().storage();
+        assert_eq!(
+            &disk.deref()[..KiB!(8)],
+            [0x2468ace0u32; KiB!(8) / size_of::<u32>()].as_bytes()
+        );
+        assert_eq!(&disk.deref()[KiB!(8)..], whelk_payload.as_slice());
+    }
+
+    #[test]
+    fn test_single_slot_download_buffer_async_stream_fill_interleaved_no_deadlock() {
+        // Verify `< 8 MiB` single-slot `FastbootDownloadBuffers` (`fill == None`, 1 download slot)
+        // remains deadlock-free under `oem gbl-enable-async-task` with blocking async I/O across
+        // interleaved `stream-fill`, `download` + `stream-flash`, `oem gbl-sync-tasks`,
+        // `gsi:status`, `fetch`, and `continue`.
+        let flash_payload = vec![0xA5u8; KiB!(8)];
+        let dl_cmd = format!("download:{:#x}", flash_payload.len());
+        let sf_cmd = format!("stream-flash:part_a:0x2000:{:#x}", crc32fast::hash(&flash_payload));
+        let (storage, listener, _) = run_single_slot_blocking_fastboot_session(
+            &[("part_a", KiB!(16)), ("part_b", KiB!(16)), ("misc", KiB!(64))],
+            Default::default(),
+            &[
+                b"getvar:max-download-size",
+                b"oem gbl-enable-async-task",
+                b"stream-fill:part_a:0x0:0x4000:0x11112222",
+                b"stream-fill:part_b:0x0:0x4000:0x33334444",
+                dl_cmd.as_bytes(),
+                &flash_payload,
+                sf_cmd.as_bytes(),
+                b"oem gbl-sync-tasks",
+                b"stream-fill:part_b:0x2000:0x2000:0x55556666",
+                b"gsi:status",
+                b"stream-fill:part_b:0x0:0x2000:0x77778888",
+                b"fetch:part_b:0:0x200",
+                b"stream-fill:part_a:0x0:0x1000:0x9999aaaa",
+                b"continue",
+            ],
+        );
+        let out = listener.transport_out_queue();
+        assert_eq!(out.front().map(Vec::as_slice), Some(b"OKAY0x400000".as_slice()));
+        assert!(
+            out.iter().any(|p| p == [0x77778888u32; 512 / size_of::<u32>()].as_bytes()),
+            "expected fetch to return completed fill data:\n{}",
+            listener.dump_transport_out_queue()
+        );
+        assert_eq!(out.back().map(Vec::as_slice), Some(b"OKAY".as_slice()));
+
+        let actual_a = read_gpt_partition(&storage, "part_a", KiB!(16));
+        assert_eq!(&actual_a[..KiB!(4)], [0x9999aaaau32; KiB!(4) / size_of::<u32>()].as_bytes());
+        assert_eq!(
+            &actual_a[KiB!(4)..KiB!(8)],
+            [0x11112222u32; KiB!(4) / size_of::<u32>()].as_bytes()
+        );
+        assert_eq!(&actual_a[KiB!(8)..], flash_payload.as_slice());
+
+        let actual_b = read_gpt_partition(&storage, "part_b", KiB!(16));
+        assert_eq!(&actual_b[..KiB!(8)], [0x77778888u32; KiB!(8) / size_of::<u32>()].as_bytes());
+        assert_eq!(&actual_b[KiB!(8)..], [0x55556666u32; KiB!(8) / size_of::<u32>()].as_bytes());
+    }
+
+    #[test]
+    fn test_single_slot_download_buffer_async_stream_fill_boot_no_deadlock() {
+        // Verify `< 8 MiB` single-slot `FastbootDownloadBuffers` (`fill == None`, 1 download slot)
+        // completes back-to-back `stream-fill` -> `download` (boot image) -> `boot` cleanly under
+        // `oem gbl-enable-async-task` with blocking async I/O without deadlock.
+        let boot_img = read_test_data("android/boot_v2_a.img");
+        let mut boot_buffer = TestBootBuffer::new();
+        let boot_dl_cmd = format!("download:{:#x}", boot_img.len());
+        let (storage, _, result) = run_single_slot_blocking_fastboot_session(
+            &[("part_b", KiB!(16))],
+            boot_buffer.get(),
+            &[
+                b"oem gbl-enable-async-task",
+                b"stream-fill:part_b:0x0:0x4000:0xdeadbeef",
+                boot_dl_cmd.as_bytes(),
+                &boot_img,
+                b"boot",
+            ],
+        );
+        let (ramdisk, _, kernel, _) =
+            split_loaded_android(result.loaded_image_info, boot_buffer.get()).unwrap();
+        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel.raw());
+        assert_eq!(
+            read_gpt_partition(&storage, "part_b", KiB!(16)).as_slice(),
+            [0xdeadbeefu32; KiB!(16) / size_of::<u32>()].as_bytes()
+        );
+    }
+
+    #[test]
+    fn test_run_with_buffers_reuses_outer_buffers_across_shorter_entries() {
+        // Verify `FastbootDownloadBuffers` pre-allocated in an outer scope can be borrowed via
+        // `&buffers` by shorter-lived `GblFastbootEntry` callbacks (matching `android_main` /
+        // `zircon_main`) and reused across sequential fastboot sessions.
+        fn invoke_with_shorter_entry<'a, G: GblOps<'a>>(
+            ops: &mut G,
+            mut run_fastboot: impl FnMut(GblFastbootEntry<'_, G>),
+        ) {
+            let (async_task_state, mut result) =
+                (Shared::from(AsyncTaskState::default()), GblFastbootResult::default());
+            run_fastboot(GblFastbootEntry {
+                ops,
+                boot_buffer: Default::default(),
+                result: &mut result,
+                load_result: None,
+                async_task_state: &async_task_state,
+            });
+        }
+
+        let mut download = AlignedBuffer::new(MiB!(24), KiB!(4));
+        let buffers = FastbootDownloadBuffers::new(&mut download);
+
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"part", vec![0u8; KiB!(16)]);
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        gbl_ops.avb_device_status.is_unlocked = true;
+
+        for fill_val in [0x11223344u32, 0x55667788u32] {
+            let fill_cmd = format!("stream-fill:part:0x0:0x4000:{fill_val:#x}");
+            let listener: SharedTestListener = Default::default();
+            for input in [
+                b"getvar:max-download-size".as_slice(),
+                b"oem gbl-enable-async-task",
+                fill_cmd.as_bytes(),
+                b"oem gbl-sync-tasks",
+                b"continue",
+            ] {
+                listener.add_transport_input(input);
+            }
+            invoke_with_shorter_entry(&mut gbl_ops, |entry| {
+                let mut transports = [&listener];
+                block_on(entry.run_with_buffers(
+                    &buffers,
+                    Vec::new(),
+                    &mut transports,
+                    None::<&SharedTestListener>,
+                ));
+            });
+            assert_eq!(listener.transport_out_queue()[0], b"OKAY0x800000");
+            let part = storage[0].partition_io(None).unwrap();
+            let disk = part.dev().io().storage();
+            assert_eq!(disk.deref(), [fill_val; KiB!(16) / size_of::<u32>()].as_bytes());
+        }
     }
 }

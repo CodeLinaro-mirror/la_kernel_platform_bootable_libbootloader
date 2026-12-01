@@ -34,7 +34,9 @@ use fastboot::{Transport, MAX_COMMAND_SIZE};
 use gbl_async::{block_on_mut, YieldCounter};
 use liberror::{Error, Result};
 use libgbl::{
-    fastboot::{FutContext, GblFastbootEntry, GblGenericTransport, PinFutContainer},
+    fastboot::{
+        FastbootDownloadBuffers, FutContext, GblFastbootEntry, GblGenericTransport, PinFutContainer,
+    },
     GblOps,
 };
 
@@ -145,7 +147,7 @@ mod network_fastboot {
 
 /// No-op network fastboot types for prod builds.
 ///
-/// [GblFastbootEntry::run] takes an `Option<impl GblTcpStream>` argument, and
+/// [GblFastbootEntry::run_with_buffers] takes an `Option<impl GblTcpStream>` argument, and
 /// unfortunately the Rust compiler does seem to require a real [GblTcpStream]
 /// implementation even if we're just passing `None` (since it needs to know how
 /// much stack space to reserve when instantiating the function).
@@ -417,17 +419,13 @@ pub(crate) fn efi_gbl_fastboot_entry<'a, G: GblOps<'a>>(
         // LINT.ThenChange(/gbl/tests/qemu/qemu_test_utils.py)
     }
 
-    // Split the download buffer into 2 chunks (1 parallel flash + 1 parallel download), while
-    // allowing lightweight background tasks (such as `stream-fill`, which waits for FIFO head
-    // ordering before acquiring a buffer) to queue without stalling `schedule_task`.
-    const GBL_FB_DOWNLOAD_BUFFERS: usize = 2;
+    // Partition the bulk download buffer into download pool buffers (plus a dedicated `stream-fill`
+    // buffer when large enough), while allowing background tasks to queue without stalling
+    // `schedule_task`.
     const GBL_FB_MAX_ASYNC_TASKS: usize = 16;
-    let chunk_size = buffer.len() / GBL_FB_DOWNLOAD_BUFFERS;
-    let mut bufs: ArrayVec<Option<&mut [u8]>, GBL_FB_DOWNLOAD_BUFFERS> =
-        ArrayVec::from_iter(buffer.chunks_exact_mut(chunk_size).map(Some));
-    let bufs = &(bufs.as_mut_slice()).into();
-    let mut fut = Box::pin(fb.run(
-        bufs,
+    let buffers = FastbootDownloadBuffers::new(buffer);
+    let mut fut = Box::pin(fb.run_with_buffers(
+        &buffers,
         VecPinFut::new(GBL_FB_MAX_ASYNC_TASKS),
         &mut transport_protocols,
         tcp,
