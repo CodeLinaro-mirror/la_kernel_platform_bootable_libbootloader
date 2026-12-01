@@ -2544,13 +2544,18 @@ where
         res
     }
 
-    async fn boot(&mut self, resp: impl InfoSender + OkaySender) -> CommandResult<()> {
+    async fn boot(&mut self, mut resp: impl InfoSender + OkaySender) -> CommandResult<()> {
         // Post-load fastboot continues with the images loaded before it.
         if self.state.data.load_result.is_some() {
             return Err("Not supported after images are loaded".into());
         }
         self.state.check_unlocked(self.gbl_ops)?;
         let (img, sz) = self.state.take_download().ok_or("No boot image staged")?;
+        // Drain pending async tasks before re-syncing partition caches or reading partitions
+        // synchronously during boot. Two concurrent background writers can otherwise hold all
+        // `Disk::pool` scratch buffers while a boot image is staged, deadlocking synchronous reads
+        // and leaving unflushed writes on disk.
+        self.state.sync_tasks(self.gbl_ops, &mut resp, "Boot").await;
         // Re-sync preloaded partitions. Device state or disk content might have changed due to
         // flashing etc.
         self.gbl_ops.sync_partition_buffer(true)?;
@@ -11650,5 +11655,105 @@ pub(crate) mod test {
             read_misc_gsi_message(&mut gbl_ops).unwrap().status(),
             Ok(Some(MiscGsiStatus::Wipe))
         );
+    }
+
+    /// Creates a blocking 2-scratch-buffer GPT disk containing `vbmeta_a` (populated with
+    /// `android/vbmeta_v2_a.img`) plus `extra_parts`, enabling `set_blocking(true)` so async
+    /// storage writers stay in flight across polls.
+    fn make_blocking_android_gpt_storage(extra_parts: &[(&str, usize)]) -> FakeGblOpsStorage {
+        let vbmeta_img = read_test_data("android/vbmeta_v2_a.img");
+        let mut storage = FakeGblOpsStorage::default();
+        storage.0.push(TestGblDisk::new_gpt(
+            Disk::new_ram_alloc(512, 512, vec![0u8; KiB!(256)]).unwrap(),
+            new_gpt_max(),
+        ));
+        let mut builder = storage[0].gpt_builder().unwrap();
+        let parts = core::iter::once(("vbmeta_a", vbmeta_img.len().next_multiple_of(512)))
+            .chain(extra_parts.iter().copied());
+        for (idx, (name, size)) in parts.enumerate() {
+            let uid = [u8::try_from(idx + 1).unwrap(); GPT_GUID_LEN];
+            builder.add(name, [1u8; GPT_GUID_LEN], uid, 0, Some(size as u64)).unwrap();
+        }
+        block_on(builder.persist()).unwrap();
+        let mut vbmeta_data = vbmeta_img;
+        block_on(storage[0].partition_io(Some("vbmeta_a")).unwrap().write(0, &mut vbmeta_data))
+            .unwrap();
+        storage[0].get_blk_io().set_blocking(true);
+        storage
+    }
+
+    /// Reads `size` bytes from GPT partition `name` on disk 0.
+    fn read_gpt_partition(storage: &FakeGblOpsStorage, name: &str, size: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; size];
+        block_on(storage[0].partition_io(Some(name)).unwrap().read(0, &mut buf[..])).unwrap();
+        buf
+    }
+
+    #[test]
+    fn test_boot_syncs_pending_async_fill_and_flash_with_two_disk_scratch_buffers() {
+        // Reproduce the `Disk::pool` exhaustion deadlock when a 3-slot download buffer pool lets
+        // two concurrent background disk writers (`Fill` + `StreamFlash`) hold both scratch
+        // buffers of a 2-scratch-buffer GPT disk while a boot image is staged in the third slot
+        // and `boot` performs synchronous partition reads (`vbmeta_a`).
+        let boot_img = read_test_data("android/boot_v2_a.img");
+        let storage =
+            make_blocking_android_gpt_storage(&[("part_fill", KiB!(16)), ("part_flash", KiB!(16))]);
+
+        let mut gbl_ops = default_test_gbl_ops(&storage);
+        gbl_ops.current_slot = Some(Ok(0));
+        gbl_ops.avb_device_status.is_unlocked = true;
+
+        let async_task_state = Shared::from(AsyncTaskState::default());
+        let mut result = GblFastbootResult::default();
+        let mut boot_buffer = TestBootBuffer::new();
+        let buffer_pool = Shared::from(vec![Some(vec![0u8; boot_img.len().max(KiB!(64))]); 3]);
+        let listener: SharedTestListener = Default::default();
+
+        let flash_payload = vec![0x5Au8; KiB!(16)];
+        let flash_crc = crc32fast::hash(&flash_payload);
+
+        listener.add_transport_input(b"oem gbl-enable-async-task");
+        listener.add_transport_input(b"stream-fill:part_fill:0x0:0x4000:0x13579bdf");
+        listener.add_transport_input(format!("download:{:#x}", flash_payload.len()).as_bytes());
+        listener.add_transport_input(&flash_payload);
+        listener
+            .add_transport_input(format!("stream-flash:part_flash:0x0:{flash_crc:#x}").as_bytes());
+        listener.add_transport_input(format!("download:{:#x}", boot_img.len()).as_bytes());
+        listener.add_transport_input(&boot_img);
+        listener.add_transport_input(b"boot");
+
+        let entry = GblFastbootEntry {
+            ops: &mut gbl_ops,
+            boot_buffer: boot_buffer.get(),
+            result: &mut result,
+            load_result: None,
+            async_task_state: &async_task_state,
+        };
+        let mut transports = [&listener];
+        block_on(entry.run(&buffer_pool, Vec::new(), &mut transports, None::<&SharedTestListener>));
+
+        let out = listener.transport_out_queue();
+        assert!(
+            out.iter().any(|p| p == b"INFOBoot waiting on 2 I/O task(s)"),
+            "expected boot to wait on 2 pending I/O tasks:\n{}",
+            listener.dump_transport_out_queue()
+        );
+        assert!(
+            out.iter().any(|p| p == b"INFOBoot image as Android slot a"),
+            "expected boot to succeed for Android slot a:\n{}",
+            listener.dump_transport_out_queue()
+        );
+        assert_eq!(out.back().map(Vec::as_slice), Some(b"OKAY".as_slice()));
+
+        let (ramdisk, _, kernel, _) =
+            split_loaded_android(result.loaded_image_info, boot_buffer.get()).unwrap();
+        checks_loaded_v2_slot_a_unlocked_mode(ramdisk, kernel.raw());
+
+        // Confirm both background writes landed on disk before `boot` completed.
+        assert_eq!(
+            read_gpt_partition(&storage, "part_fill", KiB!(16)).as_slice(),
+            [0x13579bdfu32; KiB!(16) / size_of::<u32>()].as_bytes()
+        );
+        assert_eq!(read_gpt_partition(&storage, "part_flash", KiB!(16)), flash_payload);
     }
 }
