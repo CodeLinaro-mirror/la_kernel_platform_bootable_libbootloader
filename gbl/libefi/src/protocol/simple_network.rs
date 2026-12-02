@@ -240,6 +240,18 @@ mod test {
         const PAYLOAD: [u8; 6] = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02];
         const PROTOCOL: u16 = 0x86dd;
 
+        /// Mock `EFI_SIMPLE_NETWORK_PROTOCOL.Transmit` callback verifying forwarded arguments.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * If `buf` is non-null, `buf` points to `buf_size` (`<= isize::MAX as usize`)
+        ///   consecutive initialized `u8` bytes within a single live allocation, valid for reads
+        ///   without conflicting mutation.
+        /// * `src` and `dest` are non-null, aligned for [`EfiMacAddress`], and valid for reads of
+        ///   one initialized [`EfiMacAddress`] without conflicting mutation.
+        /// * `protocol` is non-null, aligned for `u16`, and valid for reads of one initialized
+        ///   `u16` without conflicting mutation.
         unsafe extern "efiapi" fn c_transmit(
             _: *mut EfiSimpleNetworkProtocol,
             header_size: usize,
@@ -252,10 +264,19 @@ mod test {
             assert_eq!(header_size, HEADER_SIZE);
             assert_eq!(buf_size, PAYLOAD.len());
             assert!(!buf.is_null(), "expected non-null transmit buffer");
-            // SAFETY: `buf`, `src`, `dest`, and `protocol` are valid for the duration of this
-            // mock callback as passed by `SimpleNetworkProtocol::transmit`.
+            // SAFETY:
+            // * Contract (`slice::from_raw_parts`): `buf` was checked non-null above, is 1-byte
+            //   aligned for `u8`, `buf_size == PAYLOAD.len() <= isize::MAX as usize`, and by this
+            //   function's `# Safety` contract points to `buf_size` initialized, unmutated bytes in
+            //   a single live allocation for the duration of this call.
+            let frame_bytes = unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), buf_size) };
+            assert_eq!(frame_bytes, &PAYLOAD);
+            // SAFETY:
+            // * Contract (raw pointer reads of `src`, `dest`, and `protocol`): by this function's
+            //   `# Safety` contract, each pointer is non-null, properly aligned for its `Copy`
+            //   pointee type, and points to an initialized, unmutated value for the duration of
+            //   this call.
             unsafe {
-                assert_eq!(core::slice::from_raw_parts(buf.cast::<u8>(), buf_size), &PAYLOAD);
                 assert_eq!((*src).addr[0], 0x11);
                 assert_eq!((*dest).addr[0], 0x22);
                 assert_eq!(*protocol, PROTOCOL);
@@ -281,7 +302,7 @@ mod test {
 
     #[test]
     fn test_transmit_propagates_not_ready() {
-        unsafe extern "efiapi" fn c_not_ready(
+        extern "efiapi" fn c_not_ready(
             _: *mut EfiSimpleNetworkProtocol,
             _: usize,
             _: usize,

@@ -169,7 +169,12 @@ mod test {
 
     #[test]
     fn fixup_bootconfig_no_op() {
-        // No-op C callback implementation.
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.FixupBootconfig` callback writing zero bytes.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `fixup_size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
@@ -178,7 +183,9 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `fixup_size` is a valid pointer to writtable usize buffer.
+            // * Contract (raw pointer write `*fixup_size`; `usize: Copy` has no drop glue):
+            //   `fixup_size` is non-null, aligned for `usize`, and valid for exclusive writes per
+            //   this function's `# Safety` contract.
             unsafe {
                 *fixup_size = 0;
             }
@@ -205,7 +212,19 @@ mod test {
         const EXPECTED_LEN: usize = 4;
         const EXPECTED_FIXUP: &[u8] = b"e=f\n";
 
-        // C callback implementation to add "e=f" to the given bootconfig.
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.FixupBootconfig` callback appending `e=f\n`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `bootconfig` is non-null and points to `bootconfig_size` (`<= isize::MAX as usize`)
+        ///   consecutive initialized `u8` bytes within a single live allocation, valid for reads
+        ///   without conflicting mutation.
+        /// * `fixup_size` is non-null, aligned for `usize`, disjoint from `bootconfig` and `fixup`,
+        ///   and valid for exclusive reads and writes of one initialized `usize`.
+        /// * `fixup` is non-null, disjoint from `bootconfig` and `fixup_size`, and valid for
+        ///   exclusive writes of `*fixup_size` `u8` bytes (within a single live allocation when
+        ///   `*fixup_size > 0`).
         unsafe extern "efiapi" fn c_add_ef(
             _: *mut GblEfiOsConfigurationProtocol,
             bootconfig_size: usize,
@@ -214,19 +233,39 @@ mod test {
             fixup: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `bootconfig` is a valid pointer to the buffer at least `bootconfig_size` size.
+            // * Contract (`slice::from_raw_parts`): `bootconfig` is non-null, 1-byte aligned for
+            //   `u8`, and by this function's `# Safety` contract points to `bootconfig_size`
+            //   (`<= isize::MAX`) initialized, unmutated bytes in a single live allocation for the
+            //   duration of this call.
             let bootconfig_buffer = unsafe { slice::from_raw_parts(bootconfig, bootconfig_size) };
 
             assert_eq!(bootconfig_buffer, EXPECTED_BOOTCONFIG);
 
             // SAFETY:
-            // * `fixup` is a valid writtable buffer with enough space for test data.
-            // * `fixup_size` is a valid pointer to writtable usize buffer.
-            let fixup_buffer = unsafe {
+            // * Contract (raw pointer read `*fixup_size`): `fixup_size` is non-null, aligned for
+            //   `usize`, and points to an initialized `usize` per this function's `# Safety`
+            //   contract.
+            let capacity = unsafe { *fixup_size };
+            assert!(capacity >= EXPECTED_FIXUP.len(), "fixup buffer smaller than test payload");
+            // SAFETY:
+            // * Contract (raw pointer write `*fixup_size`): `fixup_size` remains valid for
+            //   exclusive writes of `usize` per this function's `# Safety` contract.
+            unsafe {
                 *fixup_size = EXPECTED_FIXUP.len();
-                slice::from_raw_parts_mut(fixup, *fixup_size)
-            };
-            fixup_buffer.copy_from_slice(EXPECTED_FIXUP);
+            }
+            // SAFETY:
+            // * Contract (`pointer::copy_from_nonoverlapping`; `u8: Copy` has no drop glue):
+            //   - `EXPECTED_FIXUP.as_ptr()` is non-null, 1-byte aligned for `u8`, and valid for
+            //     reads of `EXPECTED_FIXUP.len()` initialized bytes (`'static` slice literal).
+            //   - `fixup` is non-null, 1-byte aligned for `u8`, and valid for exclusive writes of
+            //     `EXPECTED_FIXUP.len() <= capacity` bytes within a single live allocation per
+            //     `# Safety` and the `assert!` above (`fixup` is disjoint from `bootconfig` and
+            //     `fixup_size`).
+            //   - Because `fixup` is valid for exclusive writes while `EXPECTED_FIXUP` lives in
+            //     immutable `'static` memory, the copied byte ranges do not overlap.
+            unsafe {
+                fixup.copy_from_nonoverlapping(EXPECTED_FIXUP.as_ptr(), EXPECTED_FIXUP.len());
+            }
 
             EFI_STATUS_SUCCESS
         }
@@ -250,7 +289,7 @@ mod test {
     #[test]
     fn fixup_bootconfig_error() {
         // C callback implementation to return an error.
-        unsafe extern "efiapi" fn c_error(
+        extern "efiapi" fn c_error(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
             _: *const u8,
@@ -277,7 +316,13 @@ mod test {
     #[test]
     fn fixup_bootconfig_fixup_buffer_too_small() {
         const EXPECTED_REQUESTED_FIXUP_SIZE: usize = 256;
-        // C callback implementation to return an error.
+
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.FixupBootconfig` reporting buffer too small.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `fixup_size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_error(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
@@ -286,7 +331,9 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `fixup_size` is a valid pointer to writtable usize buffer.
+            // * Contract (raw pointer write `*fixup_size`; `usize: Copy` has no drop glue):
+            //   `fixup_size` is non-null, aligned for `usize`, and valid for exclusive writes per
+            //   this function's `# Safety` contract.
             unsafe {
                 *fixup_size = EXPECTED_REQUESTED_FIXUP_SIZE;
             }
@@ -312,7 +359,19 @@ mod test {
         const EXPECTED_COMMANDLINE: &CStr = c"a=b c";
         const EXPECTED_FIXUP: &[u8] = b"d=e";
 
-        // C callback implementation to add "d=e" to the given command line.
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.FixupKernelCommandline` appending `d=e`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `commandline` is non-null and points to a NUL-terminated C string of initialized bytes
+        ///   within a single live allocation (total byte length including NUL `<= isize::MAX`),
+        ///   valid for reads without conflicting mutation.
+        /// * `fixup_size` is non-null, aligned for `usize`, disjoint from `commandline` and
+        ///   `fixup`, and valid for exclusive reads and writes of one initialized `usize`.
+        /// * `fixup` is non-null, disjoint from `commandline` and `fixup_size`, and valid for
+        ///   exclusive writes of `*fixup_size` `u8` bytes (within a single live allocation when
+        ///   `*fixup_size > 0`).
         unsafe extern "efiapi" fn c_add_de(
             _: *mut GblEfiOsConfigurationProtocol,
             commandline_size: usize,
@@ -321,19 +380,39 @@ mod test {
             fixup: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `commandline` is a valid pointer to a null-terminated string.
-            let commandline = unsafe { CStr::from_ptr(commandline as _) };
+            // * Contract (`CStr::from_ptr`): `commandline` is non-null and by this function's
+            //   `# Safety` contract points to an initialized, unmutated NUL-terminated byte string
+            //   within a single live allocation of `<= isize::MAX` bytes for the duration of this
+            //   call.
+            let commandline = unsafe { CStr::from_ptr(commandline.cast()) };
             assert_eq!(commandline, EXPECTED_COMMANDLINE);
             assert_eq!(commandline_size, EXPECTED_COMMANDLINE.count_bytes());
 
             // SAFETY:
-            // * `fixup` is a valid writable buffer with enough space for test data.
-            // * `fixup_size` is a valid pointer to writable usize buffer.
-            let fixup_buffer = unsafe {
+            // * Contract (raw pointer read `*fixup_size`): `fixup_size` is non-null, aligned for
+            //   `usize`, and points to an initialized `usize` per this function's `# Safety`
+            //   contract.
+            let capacity = unsafe { *fixup_size };
+            assert!(capacity >= EXPECTED_FIXUP.len(), "fixup buffer smaller than test payload");
+            // SAFETY:
+            // * Contract (raw pointer write `*fixup_size`): `fixup_size` remains valid for
+            //   exclusive writes of `usize` per this function's `# Safety` contract.
+            unsafe {
                 *fixup_size = EXPECTED_FIXUP.len();
-                slice::from_raw_parts_mut(fixup, *fixup_size)
-            };
-            fixup_buffer.copy_from_slice(EXPECTED_FIXUP);
+            }
+            // SAFETY:
+            // * Contract (`pointer::copy_from_nonoverlapping`; `u8: Copy` has no drop glue):
+            //   - `EXPECTED_FIXUP.as_ptr()` is non-null, 1-byte aligned for `u8`, and valid for
+            //     reads of `EXPECTED_FIXUP.len()` initialized bytes (`'static` slice literal).
+            //   - `fixup` is non-null, 1-byte aligned for `u8`, and valid for exclusive writes of
+            //     `EXPECTED_FIXUP.len() <= capacity` bytes within a single live allocation per
+            //     `# Safety` and the `assert!` above (`fixup` is disjoint from `commandline` and
+            //     `fixup_size`).
+            //   - Because `fixup` is valid for exclusive writes while `EXPECTED_FIXUP` lives in
+            //     immutable `'static` memory, the copied byte ranges do not overlap.
+            unsafe {
+                fixup.copy_from_nonoverlapping(EXPECTED_FIXUP.as_ptr(), EXPECTED_FIXUP.len());
+            }
 
             EFI_STATUS_SUCCESS
         }
@@ -359,7 +438,7 @@ mod test {
     #[test]
     fn fixup_kernel_commandline_error() {
         // C callback implementation to return an error.
-        unsafe extern "efiapi" fn c_error(
+        extern "efiapi" fn c_error(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
             _: *const u8,
@@ -388,7 +467,14 @@ mod test {
     #[test]
     fn fixup_kernel_commandline_fixup_buffer_too_small() {
         const EXPECTED_REQUESTED_FIXUP_SIZE: usize = 256;
-        // C callback implementation to return an error.
+
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.FixupKernelCommandline` reporting buffer too
+        /// small.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `fixup_size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_error(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
@@ -397,7 +483,9 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `fixup_size` is a valid pointer to writable usize buffer.
+            // * Contract (raw pointer write `*fixup_size`; `usize: Copy` has no drop glue):
+            //   `fixup_size` is non-null, aligned for `usize`, and valid for exclusive writes per
+            //   this function's `# Safety` contract.
             unsafe {
                 *fixup_size = EXPECTED_REQUESTED_FIXUP_SIZE;
             }
@@ -423,7 +511,7 @@ mod test {
     #[test]
     fn fixup_kernel_commandline_revision_1_0() {
         // C callback implementation that must not be called.
-        unsafe extern "efiapi" fn c_unreachable(
+        extern "efiapi" fn c_unreachable(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
             _: *const u8,
@@ -451,7 +539,15 @@ mod test {
 
     #[test]
     fn select_device_trees_selected() {
-        // C callback implementation to select first component.
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.SelectDeviceTrees` selecting the first entry.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `device_trees` is non-null, aligned for
+        /// [`GblEfiVerifiedDeviceTree`], and valid for exclusive reads and writes of `num`
+        /// consecutive initialized [`GblEfiVerifiedDeviceTree`] elements within a single live
+        /// allocation (`num * size_of::<GblEfiVerifiedDeviceTree>() <= isize::MAX as usize`) for
+        /// the duration of this call.
         unsafe extern "efiapi" fn c_select_first(
             _: *mut GblEfiOsConfigurationProtocol,
             num: usize,
@@ -460,7 +556,10 @@ mod test {
             assert_eq!(num, 1);
 
             // SAFETY:
-            // * device_trees is non-null buffer available for write.
+            // * Contract (raw pointer field write `(*device_trees).selected`; `bool: Copy` has no
+            //   drop glue): `num == 1` was asserted above, so by this function's `# Safety`
+            //   contract `device_trees` is non-null, aligned for `GblEfiVerifiedDeviceTree`, and
+            //   valid for exclusive writes to its first initialized element.
             unsafe {
                 (*device_trees).selected = true;
             }
@@ -486,7 +585,17 @@ mod test {
         const FIT_BUFFER: &[u8] = &[0x00, 0x01, 0x02, 0x03];
         const EXPECTED_SELECTED_CONFIGURATION_OFFSET: usize = 0x20;
 
-        // C callback implementation to select fixed configuration.
+        /// Mock `GBL_EFI_OS_CONFIGURATION_PROTOCOL.SelectFitConfiguration` returning a fixed
+        /// offset.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * If `fit` is non-null, `fit` points to `fit_size` (`<= isize::MAX as usize`)
+        ///   consecutive initialized `u8` bytes within a single live allocation, valid for reads
+        ///   without conflicting mutation.
+        /// * `selected_configuration_offset` is non-null, aligned for `usize`, disjoint from `fit`,
+        ///   and valid for exclusive writes of one `usize`.
         unsafe extern "efiapi" fn c_select_fixed_configuration(
             _: *mut GblEfiOsConfigurationProtocol,
             fit_size: usize,
@@ -501,12 +610,18 @@ mod test {
             assert_eq!(metadata_size, 0);
             assert!(metadata.is_null());
 
-            // SAFETY: `fit` points to a valid buffer of `fit_size` length.
+            // SAFETY:
+            // * Contract (`slice::from_raw_parts`): `fit` was checked non-null above, is 1-byte
+            //   aligned for `u8`, `fit_size == FIT_BUFFER.len() <= isize::MAX as usize`, and by
+            //   this function's `# Safety` contract points to `fit_size` initialized, unmutated
+            //   bytes in a single live allocation for the duration of this call.
             let received_fit = unsafe { std::slice::from_raw_parts(fit, fit_size) };
             assert_eq!(received_fit, FIT_BUFFER);
 
             // SAFETY:
-            // * `selected_configuration_offset` is a valid pointer to writtable usize buffer.
+            // * Contract (raw pointer write `*selected_configuration_offset`; `usize: Copy` has no
+            //   drop glue): `selected_configuration_offset` is non-null, aligned for `usize`, and
+            //   valid for exclusive writes per this function's `# Safety` contract.
             unsafe {
                 *selected_configuration_offset = EXPECTED_SELECTED_CONFIGURATION_OFFSET;
             }
@@ -533,7 +648,7 @@ mod test {
         const FIT_BUFFER: &[u8] = &[0x00, 0x01, 0x02, 0x03];
 
         // C callback implementation to return an error.
-        unsafe extern "efiapi" fn c_select_fit_unsupported(
+        extern "efiapi" fn c_select_fit_unsupported(
             _: *mut GblEfiOsConfigurationProtocol,
             _: usize,
             _: *const u8,

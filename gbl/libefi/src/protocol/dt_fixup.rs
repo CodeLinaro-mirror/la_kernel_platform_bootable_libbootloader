@@ -79,18 +79,32 @@ mod test {
         const DEVICE_TREE_BUFFER: &[u8] = b"this_is_device_tree";
         const UPDATED_DEVICE_TREE_BUFFER: &[u8] = b"this_is_device_trie";
 
-        // C callback implementation to modify provided FDT to UPDATED_DEVICE_TREE_BUFFER.
+        /// Mock `EFI_DT_FIXUP_PROTOCOL.Fixup` callback that rewrites the FDT in place.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `buffer_size` is non-null, aligned for `usize`, and valid for reads of an initialized
+        ///   `usize` (`*buffer_size <= isize::MAX as usize`) without conflicting writes.
+        /// * `device_tree` is non-null and points to `*buffer_size` consecutive initialized `u8`
+        ///   bytes within a single live allocation (disjoint from `buffer_size`), valid for
+        ///   exclusive reads and writes with no aliasing references.
         unsafe extern "efiapi" fn c_modify(
             _: *mut EfiDtFixupProtocol,
             device_tree: *mut c_void,
             buffer_size: *mut usize,
         ) -> EfiStatus {
             // SAFETY:
-            // * `device_tree` is a valid pointer to the writtable buffer at least `buffer_size`
-            // size.
-            // * `buffer_size` is a valid pointer to usize.
-            let fdt_buffer =
-                unsafe { slice::from_raw_parts_mut(device_tree as *mut u8, *buffer_size) };
+            // * Contract (raw pointer read `*buffer_size`): `buffer_size` is non-null, aligned for
+            //   `usize`, and points to an initialized `usize` per this function's `# Safety`
+            //   contract.
+            let len = unsafe { *buffer_size };
+            // SAFETY:
+            // * Contract (`slice::from_raw_parts_mut`): `device_tree` is non-null, 1-byte aligned
+            //   for `u8`, and by this function's `# Safety` contract points to `len`
+            //   (`<= isize::MAX`) initialized, exclusively accessible `u8` bytes within a single
+            //   live allocation for the duration of this call.
+            let fdt_buffer = unsafe { slice::from_raw_parts_mut(device_tree.cast::<u8>(), len) };
             assert_eq!(fdt_buffer, DEVICE_TREE_BUFFER);
 
             fdt_buffer.copy_from_slice(UPDATED_DEVICE_TREE_BUFFER);
@@ -111,14 +125,22 @@ mod test {
     #[test]
     fn fixup_device_tree_fixup_buffer_too_small() {
         const EXPECTED_REQUESTED_FIXUP_SIZE: usize = 256;
-        // C callback implementation to return an error.
+
+        /// Mock `EFI_DT_FIXUP_PROTOCOL.Fixup` callback that reports `EFI_BUFFER_TOO_SMALL`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `buffer_size` is non-null, aligned for `usize`, and valid
+        /// for exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_error(
             _: *mut EfiDtFixupProtocol,
             _: *mut c_void,
             buffer_size: *mut usize,
         ) -> EfiStatus {
             // SAFETY:
-            // * `buffer_size` is a valid pointer to writtable usize buffer.
+            // * Contract (raw pointer write `*buffer_size`; `usize: Copy` has no drop glue):
+            //   `buffer_size` is non-null, aligned for `usize`, and valid for exclusive writes per
+            //   this function's `# Safety` contract.
             unsafe {
                 *buffer_size = EXPECTED_REQUESTED_FIXUP_SIZE;
             }

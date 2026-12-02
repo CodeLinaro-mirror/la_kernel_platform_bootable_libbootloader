@@ -663,30 +663,51 @@ impl<'a> BootServices<'a> {
     pub fn locate_handle_buffer_by_protocol<T: ProtocolImpl>(&self) -> Result<LocatedHandles<'a>> {
         let mut num_handles: usize = 0;
         let mut handles: *mut EfiHandle = null_mut();
-        // SAFETY: EFI_BOOT_SERVICES method call.
+        // SAFETY:
+        // * Contract (`EFI_BOOT_SERVICES.LocateHandleBuffer`, UEFI Spec §7.3.15): boot services
+        //   must be active; `Protocol` must be valid for reads of one `EfiGuid` during the call;
+        //   `SearchKey` may be `NULL` for `ByProtocol`; and `NoHandles` and `Buffer` must be
+        //   distinct, aligned pointers valid for exclusive writes during the call.
+        // * By `BootServices<'a>` invariant (established in `initialize`), `self.boot_services`
+        //   references a valid `EFI_BOOT_SERVICES` table while boot services are active (`'a`
+        //   cannot outlive `exit_boot_services`), and `&T::GUID`, `&mut num_handles`, and
+        //   `&mut handles` are valid, non-overlapping references not retained by firmware.
         unsafe {
             efi_call!(
                 self.boot_services.locate_handle_buffer,
                 EFI_LOCATE_HANDLE_SEARCH_TYPE_BY_PROTOCOL,
                 &T::GUID,
                 null_mut(),
-                &mut num_handles as *mut usize as *mut _,
-                &mut handles as *mut *mut EfiHandle
+                &mut num_handles,
+                &mut handles
             )?
         };
 
+        let handles = NonNull::new(handles).ok_or(Error::InvalidInput)?;
+        if !handles.is_aligned()
+            || num_handles
+                .checked_mul(size_of::<EfiHandle>())
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            // Intentionally leak `handles` rather than calling `FreePool`: firmware violated the
+            // `LocateHandleBuffer` contract (returning an unaligned pointer or impossible count),
+            // so `handles` cannot be trusted to be a valid pool allocation.
+            return Err(Error::InvalidInput);
+        }
+
         // SAFETY:
-        // * If the call to `locate_handle_buffer` succeeded,
-        //   `handles` should point to a `num_handles` length array
-        //   of DeviceHandles.
-        // * This code transfers ownership of the `handles` pointer.
-        Ok(unsafe {
-            LocatedHandles::new_allocated(
-                NonNull::new(handles).ok_or(Error::InvalidInput)?,
-                num_handles,
-                self.efi_entry,
-            )
-        })
+        // * Contract (`LocatedHandles::new_allocated`): `handles` must be aligned for `EfiHandle`,
+        //   point to the start of a single live `FreePool`-compatible boot-services pool
+        //   allocation in `self.efi_entry`'s active session containing `num_handles` consecutive
+        //   initialized `EfiHandle` elements (`<= isize::MAX` bytes), and transfer exclusive
+        //   ownership until drop.
+        // * `handles` was verified non-null and aligned above with
+        //   `num_handles * size_of::<EfiHandle>() <= isize::MAX as usize`.
+        // * By UEFI Spec §7.3.15 (`LocateHandleBuffer`) and §7.2.4 (`AllocatePool`), a successful
+        //   call allocates a contiguous boot-services pool buffer of `num_handles` initialized
+        //   `EFI_HANDLE`s owned exclusively by the caller for single release via `FreePool`, and
+        //   `'a` borrowing `self.efi_entry` guarantees boot services remain active when dropped.
+        Ok(unsafe { LocatedHandles::new_allocated(handles, num_handles, self.efi_entry) })
     }
 
     /// Search and open the first found target EFI protocol.
@@ -1276,14 +1297,23 @@ impl Drop for Event<'_, '_> {
 
 /// Event notify function entry for EFI events.
 ///
-/// Safety:
+/// # Safety
 ///
-///   `ctx` must point to a `EventNotify` type object.
-///   `ctx` must live longer than the event.
-///   There should be no other references to `ctx`.
+/// The caller must ensure that if `ctx` is non-null:
+/// * `ctx` is properly aligned for [`EventNotify`] and points to an initialized, valid
+///   [`EventNotify`] instance (including a live `cb` trait object) within a single live allocation.
+/// * For the entire duration of this call (including while the notification closure executes), no
+///   other reference or pointer reads or mutates `*ctx` or its callback closure (in particular,
+///   this callback must not be invoked concurrently or reentrantly with the same `ctx`).
 unsafe extern "efiapi" fn efi_event_cb(event: EfiEvent, ctx: *mut core::ffi::c_void) {
-    // SAFETY: By safety requirement of this function, ctx points to a valid `EventNotify` object,
-    // outlives the event/the function call, and there is no other borrows.
+    // SAFETY:
+    // * Contract (`pointer::as_mut` creating `Option<&mut EventNotify>`): if `ctx` is non-null, it
+    //   must be properly aligned for `EventNotify`, dereferenceable, point to an initialized valid
+    //   `EventNotify`, and have exclusive mutable access for the lifetime of the returned
+    //   `&mut EventNotify`.
+    // * Discharged directly by this function's `# Safety` contract; the `&mut EventNotify` borrow
+    //   lasts only for this call, and no concurrent or reentrant access aliases `*ctx` while
+    //   `(event_cb.cb)(event)` runs.
     let event_cb = unsafe { (ctx as *mut EventNotify).as_mut() }.expect("Event context is null");
     (event_cb.cb)(event);
 }
@@ -1475,65 +1505,104 @@ impl DeviceHandle {
     }
 }
 
-/// `LocatedHandles` holds the array of handles returned by
-/// `BootServices::locate_handle_buffer_by_protocol()` or
-/// `BootServices::locate_handles_by_protocol()`.
-pub enum LocatedHandles<'a> {
-    /// The handle buffer was allocated dynamically and must be explicitly freed.
-    Allocated {
-        /// The handles
-        handles: &'a [DeviceHandle],
-        /// Efi entry
-        efi_entry: &'a EfiEntry,
-    },
-    /// The handle buffer has been borrowed.
-    Borrowed(&'a [DeviceHandle]),
-}
+mod located_handles {
+    use super::{DeviceHandle, EfiEntry};
+    use core::{ptr::NonNull, slice::from_raw_parts};
+    use efi_types::defs::EfiHandle;
 
-impl<'a> LocatedHandles<'a> {
-    /// SAFETY:
-    /// * `handles` is a non-null dynamically allocated pointer to `len` EfiHandles.
-    /// * No other code has access to `handles` after the call.
-    pub(crate) unsafe fn new_allocated(
-        handles: NonNull<EfiHandle>,
-        len: usize,
-        efi_entry: &'a EfiEntry,
-    ) -> Self {
-        Self::Allocated {
-            // SAFETY:
-            // * It is the caller's responsibility to guarantee that `handles` is a
-            //   valid array of DeviceHandle of size `len`.
-            // * It is the caller's responsibility to guarantee that no other code
-            //   can access `handles` after the call.
-            handles: unsafe { from_raw_parts(handles.as_ptr() as *const DeviceHandle, len) },
-            efi_entry,
+    enum LocatedHandlesInner<'a> {
+        Allocated {
+            // Safety invariant: `handles` is properly aligned for `DeviceHandle`, points to the
+            // start of a single live UEFI boot-services pool allocation in `efi_entry`'s active
+            // boot-services session that may be freed once via `EFI_BOOT_SERVICES.FreePool()`, is
+            // valid for reads of `len` consecutive initialized `DeviceHandle` elements with
+            // `len * size_of::<DeviceHandle>() <= isize::MAX as usize`, and is exclusively owned by
+            // this instance (never mutated or freed elsewhere while `self` is alive).
+            handles: NonNull<DeviceHandle>,
+            len: usize,
+            efi_entry: &'a EfiEntry,
+        },
+        Borrowed(&'a [DeviceHandle]),
+    }
+
+    /// Holds the array of handles returned by
+    /// [`BootServices::locate_handle_buffer_by_protocol`][locate_buf] or
+    /// [`BootServices::locate_handles_by_protocol`][locate_all].
+    ///
+    /// [locate_buf]: super::BootServices::locate_handle_buffer_by_protocol
+    /// [locate_all]: super::BootServices::locate_handles_by_protocol
+    pub struct LocatedHandles<'a>(LocatedHandlesInner<'a>);
+
+    impl<'a> LocatedHandles<'a> {
+        /// Wraps a UEFI pool-allocated array of `len` handles so [`Drop`] frees it via `FreePool`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that:
+        /// * `handles` is properly aligned for `EfiHandle` (and [`DeviceHandle`]) and points to the
+        ///   start of a single live UEFI boot-services pool allocation in `efi_entry`'s active
+        ///   boot-services session that may be freed once via `EFI_BOOT_SERVICES.FreePool()`.
+        /// * `handles` is valid for reads of `len` consecutive initialized `EfiHandle` elements,
+        ///   with `len * size_of::<EfiHandle>() <= isize::MAX as usize`.
+        /// * Exclusive ownership of the pool allocation is transferred to the returned
+        ///   [`LocatedHandles`]: no other pointer or reference mutates or frees the allocation, and
+        ///   it remains live and unmutated until the returned [`LocatedHandles`] drops (which
+        ///   occurs while `'a` and boot services remain active).
+        pub(crate) unsafe fn new_allocated(
+            handles: NonNull<EfiHandle>,
+            len: usize,
+            efi_entry: &'a EfiEntry,
+        ) -> Self {
+            // `DeviceHandle` is `#[repr(transparent)]` over `EfiHandle` (identical size, alignment,
+            // and bit-validity), so the caller's `# Safety` contract directly establishes the
+            // `LocatedHandlesInner::Allocated` safety invariant without forming an `'a` slice.
+            Self(LocatedHandlesInner::Allocated {
+                handles: handles.cast::<DeviceHandle>(),
+                len,
+                efi_entry,
+            })
+        }
+
+        pub(crate) fn new_borrowed(handles: &'a [DeviceHandle]) -> Self {
+            Self(LocatedHandlesInner::Borrowed(handles))
+        }
+
+        /// Get the list of handles as a slice.
+        pub fn handles(&self) -> &[DeviceHandle] {
+            match &self.0 {
+                LocatedHandlesInner::Allocated { handles, len, .. } => {
+                    // SAFETY:
+                    // * Contract (`slice::from_raw_parts`): `handles.as_ptr()` must be non-null,
+                    //   aligned for `DeviceHandle`, and valid for reads of `*len` consecutive
+                    //   initialized `DeviceHandle` values within a single live allocation of at
+                    //   most `isize::MAX` bytes without conflicting mutation for the returned
+                    //   slice's lifetime.
+                    // * `handles` is `NonNull<DeviceHandle>`, and by `Allocated`'s safety invariant
+                    //   it is aligned, points to `*len` (`*len * size_of::<DeviceHandle>() <=
+                    //   isize::MAX`) initialized `DeviceHandle` elements in a single live
+                    //   exclusively owned UEFI pool allocation, and cannot be freed by `Drop::drop`
+                    //   while `&self` is borrowed for the returned slice's lifetime.
+                    unsafe { from_raw_parts(handles.as_ptr(), *len) }
+                }
+                LocatedHandlesInner::Borrowed(handles) => handles,
+            }
         }
     }
 
-    pub(crate) fn new_borrowed(handles: &'a [DeviceHandle]) -> Self {
-        Self::Borrowed(handles)
-    }
-
-    /// Get the list of handles as a slice.
-    pub fn handles(&self) -> &[DeviceHandle] {
-        match self {
-            Self::Allocated { handles, .. } => handles,
-            Self::Borrowed(handles) => handles,
+    impl Drop for LocatedHandles<'_> {
+        fn drop(&mut self) {
+            if let LocatedHandlesInner::Allocated { handles, efi_entry, .. } = &mut self.0 {
+                efi_entry
+                    .system_table()
+                    .boot_services()
+                    .free_pool(handles.as_ptr().cast())
+                    .expect("Failed to free located handles");
+            }
         }
     }
 }
 
-impl Drop for LocatedHandles<'_> {
-    fn drop(&mut self) {
-        if let Self::Allocated { handles, efi_entry } = self {
-            efi_entry
-                .system_table()
-                .boot_services()
-                .free_pool(handles.as_ptr() as *mut _)
-                .expect("Failed to free located handles");
-        }
-    }
-}
+pub use located_handles::LocatedHandles;
 
 /// Helper macro for printing message via `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` in
 /// `EFI_SYSTEM_TABLE.ConOut`.
@@ -2175,10 +2244,16 @@ mod test {
         }
     }
 
-    /// # SAFETY:
+    /// Mock of `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL.OutputString` in the test environment.
     ///
-    /// * Caller should guarantee that `str` is a valid, null-terminated,
-    ///   UTF-16 encoded string.
+    /// # Safety
+    ///
+    /// The caller must ensure that if `str` is non-null and aligned for `u16`:
+    /// * `str` points to a NUL-terminated (`0x0000`) sequence of initialized `u16` code units
+    ///   within a single live allocation whose total byte length (including the terminating
+    ///   `0x0000`) does not exceed `isize::MAX as usize`.
+    /// * The `u16` sequence is valid for reads and is not mutated or mutably aliased for the
+    ///   duration of this call.
     unsafe extern "efiapi" fn output_string(
         _proto: *mut EfiSimpleTextOutputProtocol,
         str: *mut u16,
@@ -2188,12 +2263,27 @@ mod test {
                 return EFI_STATUS_INVALID_PARAMETER;
             }
 
-            // SAFETY: `str` is aligned and not null,
-            //         and the caller is responsible for passing a null-terminated
-            //         string.
-            let len = (0..).find(|i| unsafe { *str.add(*i) == 0x0000 }).unwrap_or(0);
+            let len = (0..)
+                .find(|&i| {
+                    // SAFETY:
+                    // * Contract (`ptr::add` and raw pointer read): `i * size_of::<u16>()` must fit
+                    //   in `isize`, `str.add(i)` must lie within the same live allocation without
+                    //   wraparound, and the `u16` at `str.add(i)` must be aligned, initialized, and
+                    //   valid for reads.
+                    // * `str` was checked non-null and aligned above, and by this function's
+                    //   `# Safety` contract points to an initialized NUL-terminated `u16` sequence
+                    //   within a single live allocation of `<= isize::MAX` bytes, so every step `i`
+                    //   up to and including the first `0x0000` is in bounds and initialized.
+                    unsafe { *str.add(i) == 0x0000 }
+                })
+                .unwrap_or(0);
 
-            // SAFETY: just verified that str is a null-terminated `len` long string.
+            // SAFETY:
+            // * Contract (`slice::from_raw_parts`): `str` is non-null and aligned for `u16`
+            //   (checked above), and the scan above together with this function's `# Safety`
+            //   contract establishes `len` initialized, unmutated `u16` elements within a single
+            //   live allocation (`len * size_of::<u16>() <= isize::MAX as usize`) for the duration
+            //   of this temporary slice.
             let str = unsafe { std::slice::from_raw_parts(str, len) };
             let str = std::string::String::from_utf16(str).unwrap();
             traces.borrow_mut().console_out_trace.strings.push(str);
@@ -3220,7 +3310,7 @@ mod test {
             static PANICS_CAUGHT:AtomicU64 = const { AtomicU64::new(0) };
         }
 
-        unsafe extern "efiapi" fn fatal_error(
+        extern "efiapi" fn fatal_error(
             _: *mut GblEfiDebugProtocol,
             _: *const std::ffi::c_void,
             _: GblEfiDebugErrorTag,

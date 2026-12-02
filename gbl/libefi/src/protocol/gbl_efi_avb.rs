@@ -353,7 +353,22 @@ mod test {
         NAMES_AND_FLAGS.set(names_and_flags.to_vec());
         RETURN_VALUE.set(return_value);
 
-        /// UEFI protocol backend implementation.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ReadPartitionAttributes` backend implementation.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `num_partitions` is non-null, aligned for `usize`, and valid for exclusive reads and
+        ///   writes of one initialized `usize`.
+        /// * `partitions` is non-null, aligned for [`GblEfiAvbPartitionAttributes`], disjoint from
+        ///   `num_partitions`, and points to `*num_partitions` consecutive initialized
+        ///   [`GblEfiAvbPartitionAttributes`] elements within a single live allocation
+        ///   (byte length `*num_partitions * size_of::<GblEfiAvbPartitionAttributes>()` at most
+        ///   `isize::MAX as usize`), valid for exclusive reads and writes.
+        /// * For each element `partition` in `0..*num_partitions`, `partition.base_name` is
+        ///   non-null and valid for exclusive writes of `partition.base_name_len` bytes within a
+        ///   single live allocation disjoint from `num_partitions`, `partitions`, and every other
+        ///   partition's `base_name` buffer.
         unsafe extern "efiapi" fn read_partition_attributes(
             _: *mut GblEfiAvbProtocol,
             num_partitions: *mut usize,
@@ -363,23 +378,34 @@ mod test {
             let names_and_flags = NAMES_AND_FLAGS.take();
             let return_value = RETURN_VALUE.replace(EFI_STATUS_SUCCESS);
 
-            // SAFETY: API guarantees `num_partitions` points to a writeable usize.
-            let num_partitions = unsafe { num_partitions.as_mut().unwrap() };
+            // SAFETY:
+            // * Contract (`pointer::as_mut`): by this function's `# Safety` contract,
+            //   `num_partitions` is non-null, aligned for `usize`, initialized, and exclusively
+            //   accessible (disjoint from `partitions` and all `base_name` buffers) for the
+            //   duration of this call.
+            let num_partitions = unsafe { num_partitions.as_mut() }.unwrap();
 
-            // SAFETY: API guarantees `partitions` points to a writeable array of `num_partitions`.
+            // SAFETY:
+            // * Contract (`slice::from_raw_parts_mut`): by this function's `# Safety` contract,
+            //   `partitions` is non-null, aligned for `GblEfiAvbPartitionAttributes`, and points to
+            //   `*num_partitions` (`* size_of::<GblEfiAvbPartitionAttributes>() <= isize::MAX`)
+            //   initialized, exclusively accessible elements in a single live allocation disjoint
+            //   from `num_partitions` and all `base_name` buffers for the duration of this call.
             let partitions = unsafe { from_raw_parts_mut(partitions, *num_partitions) };
 
             for ((name_bytes, flags), partition) in
                 names_and_flags.iter().zip(partitions.iter_mut())
             {
-                // SAFETY: API guarantees each partition `base_name` points to writeable array
-                // of `base_name_len` bytes. We use `min()` to ensure we stay inside this buffer.
+                let copy_len = min(partition.base_name_len, name_bytes.len());
+                // SAFETY:
+                // * Contract (`ptr::copy_nonoverlapping`): `copy_len <= name_bytes.len()` so
+                //   `name_bytes.as_ptr()` (`&'static [u8]`) is valid for reads of `copy_len` bytes;
+                //   by this function's `# Safety` contract `partition.base_name` is non-null,
+                //   1-byte aligned, and valid for exclusive writes of `copy_len`
+                //   (`<= partition.base_name_len`) bytes; and `'static` `name_bytes` cannot overlap
+                //   the caller's mutable `partition.base_name` buffer.
                 unsafe {
-                    ptr::copy_nonoverlapping(
-                        name_bytes.as_ptr(),
-                        partition.base_name,
-                        min(partition.base_name_len, name_bytes.len()),
-                    )
+                    ptr::copy_nonoverlapping(name_bytes.as_ptr(), partition.base_name, copy_len)
                 };
 
                 // Update the length field to indicate how much we wrote.
@@ -588,12 +614,21 @@ mod test {
 
     #[test]
     fn read_device_status_returns_unlocked() {
-        /// C callback implementation that sets the flags for unlocked status.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ReadDeviceStatus` callback setting `UNLOCKED` status.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `flags_ptr` is non-null, aligned for
+        /// [`GblEfiAvbDeviceStatus`], and valid for exclusive writes of one
+        /// [`GblEfiAvbDeviceStatus`] for the duration of this call.
         unsafe extern "efiapi" fn c_return_unlocked_and_ok(
             _: *mut GblEfiAvbProtocol,
             flags_ptr: *mut GblEfiAvbDeviceStatus,
         ) -> EfiStatus {
-            // SAFETY: flags_ptr is a valid u64 pointer available to write.
+            // SAFETY:
+            // * Contract (raw pointer write `*flags_ptr`; `u64: Copy` has no drop glue):
+            //   `flags_ptr` is non-null, aligned for `GblEfiAvbDeviceStatus`, and valid for
+            //   exclusive writes per this function's `# Safety` contract.
             unsafe { *flags_ptr = efi_types::GBL_EFI_AVB_DEVICE_STATUS_UNLOCKED };
             EFI_STATUS_SUCCESS
         }
@@ -611,8 +646,8 @@ mod test {
 
     #[test]
     fn read_device_status_error_handled() {
-        /// C callback implementation that returns an error.
-        unsafe extern "efiapi" fn c_return_error(
+        // C callback implementation that returns an error.
+        extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             _: *mut GblEfiAvbDeviceStatus,
         ) -> EfiStatus {
@@ -633,7 +668,18 @@ mod test {
         const EXPECTED_STATUS: GblEfiAvbKeyValidationStatus =
             efi_types::GBL_EFI_AVB_KEY_VALIDATION_STATUS_VALID_CUSTOM_KEY;
 
-        // C callback implementation that returns an error
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ValidateVbmetaPublicKey` callback returning
+        /// `VALID_CUSTOM_KEY`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `public_key_ptr` is non-null and points to `public_key_len` (`<= isize::MAX as usize`)
+        ///   consecutive initialized `u8` bytes within a single live allocation, valid for reads
+        ///   without conflicting mutation.
+        /// * `validation_status_ptr` is non-null, aligned for [`GblEfiAvbKeyValidationStatus`],
+        ///   disjoint from the `public_key_ptr` buffer, and valid for exclusive writes of one
+        ///   [`GblEfiAvbKeyValidationStatus`].
         unsafe extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             public_key_len: usize,
@@ -643,15 +689,19 @@ mod test {
             validation_status_ptr: *mut GblEfiAvbKeyValidationStatus,
         ) -> EfiStatus {
             // SAFETY:
-            // * `public_key_ptr` is a non-null pointer to the buffer at least `public_key_len`
-            // size.
+            // * Contract (`slice::from_raw_parts`): `public_key_ptr` is non-null, 1-byte aligned
+            //   for `u8`, and by this function's `# Safety` contract points to `public_key_len`
+            //   (`<= isize::MAX`) initialized, unmutated bytes in a single live allocation for the
+            //   duration of this call.
             let public_key_buffer = unsafe { from_raw_parts(public_key_ptr, public_key_len) };
 
             assert_eq!(public_key_buffer, EXPECTED_PUBLIC_KEY);
 
             // SAFETY:
-            // * `validation_status_ptr` is a non-null pointer to GblEfiAvbKeyValidationStatus
-            // available to write.
+            // * Contract (raw pointer write `*validation_status_ptr`; `Copy` integer type has no
+            //   drop glue): `validation_status_ptr` is non-null, aligned for
+            //   `GblEfiAvbKeyValidationStatus`, and valid for exclusive writes per this function's
+            //   `# Safety` contract.
             unsafe { *validation_status_ptr = EXPECTED_STATUS };
 
             EFI_STATUS_SUCCESS
@@ -673,7 +723,7 @@ mod test {
     #[test]
     fn validate_vbmeta_public_key_error_handled() {
         // C callback implementation that returns an error
-        unsafe extern "efiapi" fn c_return_error(
+        extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             _public_key_len: usize,
             _public_key_ptr: *const u8,
@@ -698,13 +748,23 @@ mod test {
     fn handle_verification_result_data_provided() {
         const COLOR: GblEfiAvbBootColorFlags = GBL_EFI_AVB_BOOT_COLOR_RED;
 
-        // C callback implementation that returns success.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.HandleVerificationResult` callback checking `color_flags`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `result` is non-null, aligned for
+        /// [`GblEfiAvbVerificationResult`], and valid for reads of one initialized
+        /// [`GblEfiAvbVerificationResult`] without conflicting mutation for the duration of this
+        /// call.
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvbProtocol,
             result: *const GblEfiAvbVerificationResult,
         ) -> EfiStatus {
             // SAFETY:
-            // * `result` is non-null.
+            // * Contract (raw pointer field read `(*result).color_flags`): by this function's
+            //   `# Safety` contract, `result` is non-null, aligned for
+            //   `GblEfiAvbVerificationResult`, and points to an initialized, unmutated instance
+            //   whose `color_flags` (`Copy`) field is valid for reads.
             assert_eq!(unsafe { (*result).color_flags }, COLOR);
             EFI_STATUS_SUCCESS
         }
@@ -725,7 +785,7 @@ mod test {
     #[test]
     fn handle_verification_result_error() {
         // C callback implementation that returns an error.
-        unsafe extern "efiapi" fn c_return_error(
+        extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             _: *const GblEfiAvbVerificationResult,
         ) -> EfiStatus {
@@ -749,11 +809,13 @@ mod test {
         const EXPECTED_INDEX_LOCATION: usize = 1;
         const EXPECTED_ROLLBACK_INDEX: u64 = 42;
 
-        /// C callback implementation that sets rollback_index to EXPECTED_ROLLBACK_INDEX.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ReadRollbackIndex` callback returning
+        /// `EXPECTED_ROLLBACK_INDEX`.
         ///
-        /// # Safety:
-        /// Caller must guaranteed that `rollback_index_ptr` points to a valid u64 variable
-        /// available for write.
+        /// # Safety
+        ///
+        /// The caller must ensure that `rollback_index_ptr` is non-null, aligned for `u64`, and
+        /// valid for exclusive writes of one `u64` for the duration of this call.
         unsafe extern "efiapi" fn c_return_value(
             _: *mut GblEfiAvbProtocol,
             index_location: usize,
@@ -761,8 +823,10 @@ mod test {
         ) -> EfiStatus {
             assert_eq!(index_location, EXPECTED_INDEX_LOCATION);
 
-            // SAFETY: By safety requirement of this function, `rollback_index_ptr` is a valid
-            // pointer.
+            // SAFETY:
+            // * Contract (raw pointer write `*rollback_index_ptr`; `u64: Copy` has no drop glue):
+            //   `rollback_index_ptr` is non-null, aligned for `u64`, and valid for exclusive writes
+            //   per this function's `# Safety` contract.
             unsafe { *rollback_index_ptr = EXPECTED_ROLLBACK_INDEX };
             EFI_STATUS_SUCCESS
         }
@@ -780,8 +844,8 @@ mod test {
 
     #[test]
     fn read_rollback_index_error_handled() {
-        /// C callback implementation that returns an error.
-        unsafe extern "efiapi" fn c_return_error(
+        // C callback implementation that returns an error.
+        extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             _: usize,
             _: *mut u64,
@@ -802,8 +866,8 @@ mod test {
         const EXPECTED_INDEX_LOCATION: usize = 1;
         const EXPECTED_ROLLBACK_INDEX: u64 = 42;
 
-        /// C callback implementation that checks the passed parameters and returns success.
-        unsafe extern "efiapi" fn c_return_success(
+        // C callback implementation that checks the passed parameters and returns success.
+        extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvbProtocol,
             index_location: usize,
             rollback_index: u64,
@@ -827,8 +891,8 @@ mod test {
 
     #[test]
     fn write_rollback_index_error_handled() {
-        /// C callback implementation that returns an error.
-        unsafe extern "efiapi" fn c_return_error(
+        // C callback implementation that returns an error.
+        extern "efiapi" fn c_return_error(
             _: *mut GblEfiAvbProtocol,
             _: usize,
             _: u64,
@@ -849,14 +913,20 @@ mod test {
         const EXPECTED_NAME: &CStr = c"test_key";
         const EXPECTED_VALUE: &[u8] = b"test_value";
 
-        /// C callback implementation.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ReadPersistentValue` callback writing `EXPECTED_VALUE`.
         ///
-        /// # Safety:
-        /// * Caller must guaranteed that `name` points to a valid null-terminated string.
-        /// * Caller must guaranteed that `value_size` points to a valid usize available to write
-        ///   value buffer.
-        /// * Caller must guaranteed that `value` points to non-null `value_size` sized bytes
-        ///   buffer.
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `name` is non-null and points to a NUL-terminated C string of initialized bytes within
+        ///   a single live allocation (total byte length including NUL `<= isize::MAX`), valid for
+        ///   reads without conflicting mutation.
+        /// * `value_size` is non-null, aligned for `usize`, disjoint from `name` and `value`, and
+        ///   valid for reads of one initialized `usize`.
+        /// * If `*value_size > 0`, `value` is non-null and points to `*value_size`
+        ///   (`<= isize::MAX as usize`) consecutive initialized `u8` bytes within a single live
+        ///   allocation (disjoint from `name` and `value_size`), valid for exclusive reads and
+        ///   writes.
         unsafe extern "efiapi" fn c_read_persistent_value_success(
             _: *mut GblEfiAvbProtocol,
             name: *const u8,
@@ -865,19 +935,29 @@ mod test {
         ) -> EfiStatus {
             assert_eq!(
                 // SAFETY:
-                // * `name` is a valid pointer to null-terminated string.
+                // * Contract (`CStr::from_ptr`): `name` is non-null and by this function's
+                //   `# Safety` contract points to an initialized, unmutated NUL-terminated byte
+                //   string within a single live allocation of `<= isize::MAX` bytes for the
+                //   duration of this call.
                 unsafe { CStr::from_ptr(name as _) },
                 EXPECTED_NAME
             );
             assert_eq!(
                 // SAFETY:
-                // * `value_size` is a valid non-null pointer to `usize` value.
+                // * Contract (`ptr::read` of `usize: Copy`): `value_size` is non-null, aligned for
+                //   `usize`, and points to an initialized `usize` per this function's `# Safety`
+                //   contract.
                 unsafe { ptr::read(value_size) },
                 EXPECTED_VALUE.len()
             );
 
             // SAFETY:
-            // * `value` is non-null pointer available for write.
+            // * Contract (`slice::from_raw_parts_mut`): the assertion above established
+            //   `*value_size == EXPECTED_VALUE.len() > 0` (`<= isize::MAX`), so by this function's
+            //   `# Safety` contract `value` is non-null, 1-byte aligned for `u8`, and points to
+            //   `EXPECTED_VALUE.len()` initialized, exclusively accessible `u8` bytes in a single
+            //   live allocation disjoint from `name` and `value_size` for the duration of this
+            //   call.
             let value_buffer = unsafe { from_raw_parts_mut(value, EXPECTED_VALUE.len()) };
             value_buffer.copy_from_slice(EXPECTED_VALUE);
 
@@ -904,11 +984,12 @@ mod test {
     fn read_persistent_value_buffer_too_small() {
         const EXPECTED_BUFFER_SIZE: usize = 12;
 
-        /// C callback implementation.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.ReadPersistentValue` callback reporting buffer too small.
         ///
-        /// # Safety:
-        /// * Caller must guaranteed that `value_size` points to a valid usize available to write
-        ///   value buffer.
+        /// # Safety
+        ///
+        /// The caller must ensure that `value_size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_read_persistent_value_buffer_too_small(
             _: *mut GblEfiAvbProtocol,
             _: *const u8,
@@ -916,7 +997,8 @@ mod test {
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `value_size` is a valid non-null pointer to `usize` value.
+            // * Contract (`ptr::write`): `value_size` is non-null, aligned for `usize`, and valid
+            //   for exclusive writes per this function's `# Safety` contract.
             unsafe { ptr::write(value_size, EXPECTED_BUFFER_SIZE) };
 
             EFI_STATUS_BUFFER_TOO_SMALL
@@ -942,11 +1024,17 @@ mod test {
         const EXPECTED_NAME: &CStr = c"test_key";
         const EXPECTED_VALUE: &[u8] = b"test_value";
 
-        /// C callback implementation.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.WritePersistentValue` callback verifying written bytes.
         ///
-        /// # Safety:
-        /// * Caller must guarantee that `name` points to a valid null-terminated string.
-        /// * Caller must guarantee that `value` points to a valid `value_size` sized bytes buffer.
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `name` is non-null and points to a NUL-terminated C string of initialized bytes within
+        ///   a single live allocation (total byte length including NUL `<= isize::MAX`), valid for
+        ///   reads without conflicting mutation.
+        /// * If `value_size > 0`, `value` is non-null and points to `value_size`
+        ///   (`<= isize::MAX as usize`) consecutive initialized `u8` bytes within a single live
+        ///   allocation, valid for reads without conflicting mutation.
         unsafe extern "efiapi" fn c_write_persistent_value_success(
             _: *mut GblEfiAvbProtocol,
             name: *const u8,
@@ -955,14 +1043,21 @@ mod test {
         ) -> EfiStatus {
             assert_eq!(
                 // SAFETY:
-                // * `name` is a valid pointer to null-terminated string.
+                // * Contract (`CStr::from_ptr`): `name` is non-null and by this function's
+                //   `# Safety` contract points to an initialized, unmutated NUL-terminated byte
+                //   string within a single live allocation of `<= isize::MAX` bytes for the
+                //   duration of this call.
                 unsafe { CStr::from_ptr(name as _) },
                 EXPECTED_NAME
             );
             assert_eq!(value_size, EXPECTED_VALUE.len());
 
             // SAFETY:
-            // * `value` is a valid pointer to `value_size` bytes.
+            // * Contract (`slice::from_raw_parts`): the assertion above established
+            //   `value_size == EXPECTED_VALUE.len() > 0` (`<= isize::MAX`), so by this function's
+            //   `# Safety` contract `value` is non-null, 1-byte aligned for `u8`, and points to
+            //   `value_size` initialized, unmutated bytes in a single live allocation for the
+            //   duration of this call.
             let value_buffer = unsafe { from_raw_parts(value, value_size) };
             assert_eq!(value_buffer, EXPECTED_VALUE);
 
@@ -986,10 +1081,14 @@ mod test {
     fn write_persistent_value_delete() {
         const EXPECTED_NAME: &CStr = c"test_key";
 
-        /// C callback implementation for deleting a persistent value.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.WritePersistentValue` callback verifying deletion (`NULL`).
         ///
-        /// # Safety:
-        /// * Caller must guarantee that `name` points to a valid null-terminated string.
+        /// # Safety
+        ///
+        /// The caller must ensure that `name` is non-null and points to a NUL-terminated C string
+        /// of initialized bytes within a single live allocation (total byte length including NUL
+        /// `<= isize::MAX`), valid for reads without conflicting mutation for the duration of this
+        /// call.
         unsafe extern "efiapi" fn c_write_persistent_value_delete(
             _: *mut GblEfiAvbProtocol,
             name: *const u8,
@@ -998,7 +1097,10 @@ mod test {
         ) -> EfiStatus {
             assert_eq!(
                 // SAFETY:
-                // * `name` is a valid pointer to null-terminated string.
+                // * Contract (`CStr::from_ptr`): `name` is non-null and by this function's
+                //   `# Safety` contract points to an initialized, unmutated NUL-terminated byte
+                //   string within a single live allocation of `<= isize::MAX` bytes for the
+                //   duration of this call.
                 unsafe { CStr::from_ptr(name as _) },
                 EXPECTED_NAME
             );
@@ -1023,10 +1125,14 @@ mod test {
         const EXPECTED_NAME: &CStr = c"test_key";
         const EXPECTED_VALUE: &[u8] = b"test_value";
 
-        /// C callback implementation that returns an error.
+        /// Mock `GBL_EFI_AVB_PROTOCOL.WritePersistentValue` callback returning an error.
         ///
-        /// # Safety:
-        /// * Caller must guarantee that `name` points to a valid null-terminated string.
+        /// # Safety
+        ///
+        /// The caller must ensure that `name` is non-null and points to a NUL-terminated C string
+        /// of initialized bytes within a single live allocation (total byte length including NUL
+        /// `<= isize::MAX`), valid for reads without conflicting mutation for the duration of this
+        /// call.
         unsafe extern "efiapi" fn c_write_persistent_value_error(
             _: *mut GblEfiAvbProtocol,
             name: *const u8,
@@ -1035,7 +1141,10 @@ mod test {
         ) -> EfiStatus {
             assert_eq!(
                 // SAFETY:
-                // * `name` is a valid pointer to null-terminated string.
+                // * Contract (`CStr::from_ptr`): `name` is non-null and by this function's
+                //   `# Safety` contract points to an initialized, unmutated NUL-terminated byte
+                //   string within a single live allocation of `<= isize::MAX` bytes for the
+                //   duration of this call.
                 unsafe { CStr::from_ptr(name as _) },
                 EXPECTED_NAME
             );
@@ -1058,8 +1167,8 @@ mod test {
 
     #[test]
     fn factory_data_reset_success() {
-        /// C callback implementation that returns success.
-        unsafe extern "efiapi" fn c_return_success(_: *mut GblEfiAvbProtocol) -> EfiStatus {
+        // C callback implementation that returns success.
+        extern "efiapi" fn c_return_success(_: *mut GblEfiAvbProtocol) -> EfiStatus {
             EFI_STATUS_SUCCESS
         }
 
@@ -1073,8 +1182,8 @@ mod test {
 
     #[test]
     fn factory_data_reset_error() {
-        /// C callback implementation that returns success.
-        unsafe extern "efiapi" fn c_return_error(_: *mut GblEfiAvbProtocol) -> EfiStatus {
+        // C callback implementation that returns an error.
+        extern "efiapi" fn c_return_error(_: *mut GblEfiAvbProtocol) -> EfiStatus {
             EFI_STATUS_ACCESS_DENIED
         }
 

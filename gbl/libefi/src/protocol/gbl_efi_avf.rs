@@ -96,17 +96,24 @@ mod test {
     use efi_types::{
         EfiStatus, EFI_STATUS_BUFFER_TOO_SMALL, EFI_STATUS_INVALID_PARAMETER, EFI_STATUS_SUCCESS,
     };
-    use std::slice;
 
     #[test]
     fn read_vendor_dice_handover_no_op() {
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadVendorDiceHandover` callback writing zero bytes.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `size` is a valid pointer to writtable usize buffer.
+            // * Contract (raw pointer write `*size`; `usize: Copy` has no drop glue): `size` is
+            //   non-null, aligned for `usize`, and valid for exclusive writes per this function's
+            //   `# Safety` contract.
             unsafe {
                 *size = 0;
             }
@@ -128,19 +135,47 @@ mod test {
     fn read_vendor_dice_handover_provided() {
         const EXPECTED_HANDOVER: &[u8] = b"handover";
 
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadVendorDiceHandover` callback populating handover bytes.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `size` is non-null, aligned for `usize`, and valid for exclusive reads and writes of
+        ///   one initialized `usize`.
+        /// * `handover` is non-null, disjoint from `size`, and valid for exclusive writes of
+        ///   `*size` `u8` bytes (within a single live allocation when `*size > 0`).
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
             handover: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `handover` is a valid writtable buffer with enough space for test data.
-            // * `size` is a valid pointer to writtable usize buffer.
-            let handover_buffer = unsafe {
+            // * Contract (raw pointer read `*size`): `size` is non-null, aligned for `usize`, and
+            //   points to an initialized `usize` per this function's `# Safety` contract.
+            let capacity = unsafe { *size };
+            assert!(
+                capacity >= EXPECTED_HANDOVER.len(),
+                "handover buffer smaller than test payload"
+            );
+            // SAFETY:
+            // * Contract (raw pointer write `*size`): `size` remains valid for exclusive writes of
+            //   `usize` per this function's `# Safety` contract.
+            unsafe {
                 *size = EXPECTED_HANDOVER.len();
-                slice::from_raw_parts_mut(handover, *size)
-            };
-            handover_buffer.copy_from_slice(EXPECTED_HANDOVER);
+            }
+            // SAFETY:
+            // * Contract (`pointer::copy_from_nonoverlapping`; `u8: Copy` has no drop glue):
+            //   - `EXPECTED_HANDOVER.as_ptr()` is non-null, 1-byte aligned for `u8`, and valid for
+            //     reads of `EXPECTED_HANDOVER.len()` initialized bytes (`'static` slice literal).
+            //   - `handover` is non-null, 1-byte aligned for `u8`, and valid for exclusive writes
+            //     of `EXPECTED_HANDOVER.len() <= capacity` bytes within a single live allocation
+            //     per `# Safety` and the `assert!` above (`size` is disjoint from `handover`).
+            //   - Because `handover` is valid for exclusive writes while `EXPECTED_HANDOVER` lives
+            //     in immutable `'static` memory, the copied byte ranges do not overlap.
+            unsafe {
+                handover
+                    .copy_from_nonoverlapping(EXPECTED_HANDOVER.as_ptr(), EXPECTED_HANDOVER.len());
+            }
 
             EFI_STATUS_SUCCESS
         }
@@ -162,7 +197,7 @@ mod test {
 
     #[test]
     fn read_vendor_dice_handover_error() {
-        unsafe extern "efiapi" fn c_error(
+        extern "efiapi" fn c_error(
             _: *mut GblEfiAvfProtocol,
             _: *mut usize,
             _: *mut u8,
@@ -187,13 +222,21 @@ mod test {
     fn read_vendor_dice_handover_buffer_too_small() {
         const EXPECTED_REQUIRED_SIZE: usize = 256;
 
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadVendorDiceHandover` callback reporting buffer too small.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_buffer_too_small(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `size` is a valid, writable pointer supplied by the caller.
+            // * Contract (raw pointer write `*size`; `usize: Copy` has no drop glue): `size` is
+            //   non-null, aligned for `usize`, and valid for exclusive writes per this function's
+            //   `# Safety` contract.
             unsafe {
                 *size = EXPECTED_REQUIRED_SIZE;
             }
@@ -217,13 +260,21 @@ mod test {
 
     #[test]
     fn read_secretkeeper_public_key_no_op() {
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadSecretkeeperPublicKey` callback writing zero bytes.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `size` is a valid, writable pointer supplied by the caller.
+            // * Contract (raw pointer write `*size`; `usize: Copy` has no drop glue): `size` is
+            //   non-null, aligned for `usize`, and valid for exclusive writes per this function's
+            //   `# Safety` contract.
             unsafe { *size = 0 };
             EFI_STATUS_SUCCESS
         }
@@ -243,19 +294,43 @@ mod test {
     fn read_secretkeeper_public_key_provided() {
         const EXPECTED_KEY: &[u8] = b"publickey";
 
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadSecretkeeperPublicKey` callback populating key bytes.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that for the duration of this call:
+        /// * `size` is non-null, aligned for `usize`, and valid for exclusive reads and writes of
+        ///   one initialized `usize`.
+        /// * `key` is non-null, disjoint from `size`, and valid for exclusive writes of `*size`
+        ///   `u8` bytes (within a single live allocation when `*size > 0`).
         unsafe extern "efiapi" fn c_return_success(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
             key: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `key` is a valid writtable buffer with enough space for test data.
-            // * `size` is a valid pointer to writtable usize buffer.
-            let key_buf = unsafe {
+            // * Contract (raw pointer read `*size`): `size` is non-null, aligned for `usize`, and
+            //   points to an initialized `usize` per this function's `# Safety` contract.
+            let capacity = unsafe { *size };
+            assert!(capacity >= EXPECTED_KEY.len(), "key buffer smaller than test payload");
+            // SAFETY:
+            // * Contract (raw pointer write `*size`): `size` remains valid for exclusive writes of
+            //   `usize` per this function's `# Safety` contract.
+            unsafe {
                 *size = EXPECTED_KEY.len();
-                core::slice::from_raw_parts_mut(key, *size)
-            };
-            key_buf.copy_from_slice(EXPECTED_KEY);
+            }
+            // SAFETY:
+            // * Contract (`pointer::copy_from_nonoverlapping`; `u8: Copy` has no drop glue):
+            //   - `EXPECTED_KEY.as_ptr()` is non-null, 1-byte aligned for `u8`, and valid for
+            //     reads of `EXPECTED_KEY.len()` initialized bytes (`'static` slice literal).
+            //   - `key` is non-null, 1-byte aligned for `u8`, and valid for exclusive writes of
+            //     `EXPECTED_KEY.len() <= capacity` bytes within a single live allocation per
+            //     `# Safety` and the `assert!` above (`size` is disjoint from `key`).
+            //   - Because `key` is valid for exclusive writes while `EXPECTED_KEY` lives in
+            //     immutable `'static` memory, the copied byte ranges do not overlap.
+            unsafe {
+                key.copy_from_nonoverlapping(EXPECTED_KEY.as_ptr(), EXPECTED_KEY.len());
+            }
 
             EFI_STATUS_SUCCESS
         }
@@ -277,7 +352,7 @@ mod test {
 
     #[test]
     fn read_secretkeeper_public_key_error() {
-        unsafe extern "efiapi" fn c_error(
+        extern "efiapi" fn c_error(
             _: *mut GblEfiAvfProtocol,
             _: *mut usize,
             _: *mut u8,
@@ -301,13 +376,22 @@ mod test {
     fn read_secretkeeper_public_key_buffer_too_small() {
         const EXPECTED_REQUIRED_SIZE: usize = 256;
 
+        /// Mock `GBL_EFI_AVF_PROTOCOL.ReadSecretkeeperPublicKey` callback reporting buffer too
+        /// small.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `size` is non-null, aligned for `usize`, and valid for
+        /// exclusive writes of one `usize` for the duration of this call.
         unsafe extern "efiapi" fn c_buffer_too_small(
             _: *mut GblEfiAvfProtocol,
             size: *mut usize,
             _: *mut u8,
         ) -> EfiStatus {
             // SAFETY:
-            // * `size` is a valid, writable pointer supplied by the caller.
+            // * Contract (raw pointer write `*size`; `usize: Copy` has no drop glue): `size` is
+            //   non-null, aligned for `usize`, and valid for exclusive writes per this function's
+            //   `# Safety` contract.
             unsafe { *size = EXPECTED_REQUIRED_SIZE };
             EFI_STATUS_BUFFER_TOO_SMALL
         }

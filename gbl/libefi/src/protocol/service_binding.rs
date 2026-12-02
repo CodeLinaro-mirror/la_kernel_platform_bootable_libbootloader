@@ -59,19 +59,30 @@ impl<SBP: ServiceBindingProtocolInfo> Protocol<'_, SBP> {
         Ok(DeviceHandle(handle))
     }
 
-    /// Destroys the child handle.
+    /// Destroys a child handle created by [`Self::create_child`].
     ///
-    /// SAFETY:
+    /// # Safety
     ///
-    /// * It is the caller's responsibility to verify that `handle` was created
-    ///   by a call to `self.create_child`.
-    /// * It is the caller's responsibility to verify that `destroy_child` is called
-    ///   at most once per handle.
+    /// The caller must ensure that:
+    /// * `handle` was created by a prior call to [`Self::create_child`] on this same service
+    ///   binding protocol instance during the current UEFI boot services session.
+    /// * `destroy_child` has not previously been called for `handle` (at most one destruction per
+    ///   created child handle).
+    /// * No protocol interface installed on `handle` by this service binding is accessed during or
+    ///   after this call (any [`Protocol`] or [`RawProtocol`] wrapping the child interface must not
+    ///   be dereferenced again).
     pub(super) unsafe fn destroy_child(&self, handle: DeviceHandle) -> Result<()> {
         // SAFETY:
-        // * `self.interface_ptr()` points to a valid object established by `Protocol::new()`.
-        // * `self.interface_ptr()` is an input parameter and will not be retained.
-        //   It outlives the call.
+        // * Contract (`EFI_SERVICE_BINDING_PROTOCOL.DestroyChild`, UEFI Spec §11.6): `This` must
+        //   point to a valid `EfiServiceBindingProtocol` instance while boot services are active,
+        //   and `ChildHandle` must be a live child handle created by `This->CreateChild` with no
+        //   subsequent accesses to uninstalled child protocol interfaces.
+        // * By `Protocol` invariant (established in `Protocol::new`), `self.interface_ptr()` is
+        //   non-null, aligned, and points to a valid `EfiServiceBindingProtocol` for the active
+        //   boot services session, and is not retained past the call.
+        // * By this method's `# Safety` precondition, `handle` was created by `self.create_child`,
+        //   has not yet been destroyed, and no child protocol interface on `handle` is accessed
+        //   during or after this call.
         unsafe { efi_call!(self.interface().destroy_child, self.interface_ptr(), handle.0) }
     }
 }
@@ -252,7 +263,13 @@ pub(crate) mod test {
         service_binding_call_traces()
     }
 
-    pub extern "efiapi" fn create_child(
+    /// Mock of `EFI_SERVICE_BINDING_PROTOCOL.CreateChild` for unit tests.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that if `child_handle` is non-null, it is properly aligned for
+    /// `EfiHandle` and valid for exclusive writes of one `EfiHandle` for the duration of this call.
+    pub unsafe extern "efiapi" fn create_child(
         _: *mut EfiServiceBindingProtocol,
         child_handle: *mut EfiHandle,
     ) -> EfiStatus {
@@ -265,7 +282,9 @@ pub(crate) mod test {
                 EFI_STATUS_INVALID_PARAMETER
             } else {
                 // SAFETY:
-                // * `child_handle` is not null.
+                // * Contract (raw pointer write `*child_handle`; `EfiHandle: Copy` has no drop
+                //   glue): `child_handle` was checked non-null above, and by this function's
+                //   `# Safety` contract is aligned for `EfiHandle` and valid for exclusive writes.
                 unsafe { *child_handle = handle };
                 status
             }

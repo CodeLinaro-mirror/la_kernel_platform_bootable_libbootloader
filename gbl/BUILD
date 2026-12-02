@@ -19,6 +19,8 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
+exports_files(["clippy.toml"])
+
 # If we change the path to these files, update the top-level README to match.
 # LINT.IfChange
 pkg_files(
