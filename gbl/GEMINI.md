@@ -126,17 +126,38 @@ contributions.
 
 All commit messages must strictly adhere to the Android convention.
 
-- A `Bug:` or `Fix:` tag is **mandatory**.
+- A `Fix:` or `Bug:` tag is **mandatory**. Choose based on whether the CL
+  resolves the issue:
+  - **`Fix: <id>`:** **Automatically closes** the bug when the CL is submitted.
+    Use `Fix:` on a standalone bug fix or the **final** CL in a stack when it
+    clearly resolves the issue with no remaining follow-ups or cherry-picks.
+  - **`Bug: <id>`:** **Links/comments only and leaves the bug open.** Use `Bug:`
+    for intermediate/partial CLs in a stack, follow-ups, parent tracking bugs
+    that should remain open, or as the **safe default when unsure** whether
+    follow-ups or cherry-picks remain.
 - A `Test:` tag describing how the change was verified is recommended.
 
-**Format Example:**
+**Format Example (CL stack resolving a bug):**
+
+Intermediate CL (keeps the bug open):
 
 ```text
-gbl: Resolve boot failure on device XYZ
+gbl: Add null check in EFI protocol lookup
 
-This change addresses a null pointer dereference in the EFI
-protocol handling, which caused a boot hang.
+Return an error when an EFI protocol pointer is null so callers can
+handle missing protocols safely.
 
 Bug: <bug-number>
+Test: ./bazel.sh test @gbl//tests
+```
+
+Final CL (resolves the bug with no remaining follow-ups or cherry-picks):
+
+```text
+gbl: Resolve boot failure on missing EFI protocol
+
+Handle the missing-protocol error during boot instead of hanging.
+
+Fix: <bug-number>
 Test: ./bazel.sh test @gbl//tests
 ```
