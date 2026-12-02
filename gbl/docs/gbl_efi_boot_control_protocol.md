@@ -38,7 +38,7 @@ this protocol to implement A/B boot flows.
 ### Revision Number
 
 ```c
-#define GBL_EFI_BOOT_CONTROL_PROTOCOL_REVISION GBL_PROTOCOL_REVISION(1, 0)
+#define GBL_EFI_BOOT_CONTROL_PROTOCOL_REVISION GBL_PROTOCOL_REVISION(1, 1)
 ```
 
 See [GBL Custom Protocol Revisions][custom_protocol_revisions] for details about
@@ -494,15 +494,55 @@ context.
 Implementation is optional. Returning either `EFI_SUCCESS` or `EFI_UNSUPPORTED`
 has the same effect: the boot process continues.
 
+Starting in revision `1.1`, on unlocked devices firmware may return
+`EFI_ABORTED` to abort the OS handoff and drop into post-load Fastboot mode.
+This is intended for debug, diagnostic, and factory/bring-up flows — for
+example, preserving fail-site state when `HandleLoadedOs()` fails on debug
+builds, or staging final post-load artifacts (such as FDT or kernel command line
+/ `bootconfig`) for the host to retrieve via
+`GBL_EFI_FASTBOOT_PROTOCOL.GetStaged()`.
+
+**Note:** Because pausing in Fastboot halts the boot until a host or user
+restarts the device, returning `EFI_ABORTED` on an unlocked device can prevent
+automatic reset and A/B slot fallback where applicable. For failures where the
+platform instead expects an immediate reset (e.g., to trigger A/B retry or
+fallback), return a fatal error status (such as `EFI_DEVICE_ERROR` or
+`EFI_SECURITY_VIOLATION`) or invoke `EFI_RUNTIME_SERVICES.ResetSystem()`
+directly.
+
+Before entering post-load Fastboot on `EFI_ABORTED`, GBL zeroizes GBL-managed
+sensitive buffers (`GBL_EFI_BOOT_BUFFER_TYPE_PVMFW_DATA`, when populated by
+GBL). Because Fastboot allows host interaction and invokes firmware hooks via
+`GBL_EFI_FASTBOOT_PROTOCOL`, firmware is responsible for:
+
+- Scrubbing any firmware-owned secrets it loaded for the OS and enforcing its
+  own access policy on data or commands exposed through Fastboot.
+- Avoiding irreversible handoff steps (such as committing persistent rollback
+  state or starting co-processors) before deciding to return `EFI_ABORTED`,
+  unless those side effects are undone or safe to leave active during Fastboot.
+
+When leaving a firmware-triggered post-load Fastboot pause (e.g., via
+`fastboot continue`, or immediately if no Fastboot transports are available),
+GBL unconditionally triggers a normal system reboot on both development and
+production builds rather than continuing the aborted boot. Firmware using
+one-shot diagnostic triggers should clear them before returning `EFI_ABORTED` so
+the subsequent reboot proceeds normally rather than repeating the pause (e.g.,
+when no Fastboot transport is available).
+
+On locked devices (or when device lock state cannot be determined), as well as
+on protocol revisions prior to `1.1`, `EFI_ABORTED` is treated as a boot failure
+and does not enter post-load Fastboot.
+
 ### Status Codes Returned
 
-| Return Code              | Semantics                                                                                |
-| :----------------------- | :--------------------------------------------------------------------------------------- |
-| `EFI_SUCCESS`            | OS images were handled successfully.                                                     |
-| `EFI_UNSUPPORTED`        | The firmware does not need to handle OS images. GBL continues the boot process.          |
-| `EFI_INVALID_PARAMETER`  | `Self` or `Os` is `NULL`. GBL will fail to boot.                                         |
-| `EFI_SECURITY_VIOLATION` | The provided OS images fail to meet device security requirements. GBL will fail to boot. |
-| `EFI_DEVICE_ERROR`       | An internal error occurred while handling OS images. GBL will fail to boot.              |
+| Return Code              | Semantics                                                                                                                                                                                                                                |
+| :----------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EFI_SUCCESS`            | OS images were handled successfully.                                                                                                                                                                                                     |
+| `EFI_UNSUPPORTED`        | The firmware does not need to handle OS images. GBL continues the boot process.                                                                                                                                                          |
+| `EFI_ABORTED`            | *(Revision 1.1+, unlocked devices only)* Firmware aborted the OS handoff and requests pausing in post-load Fastboot. Exiting Fastboot unconditionally reboots. Treated as a boot failure on locked devices or revisions prior to `1.1`. |
+| `EFI_INVALID_PARAMETER`  | `Self` or `Os` is `NULL`. GBL will fail to boot.                                                                                                                                                                                         |
+| `EFI_SECURITY_VIOLATION` | The provided OS images fail to meet device security requirements. GBL will fail to boot.                                                                                                                                                 |
+| `EFI_DEVICE_ERROR`       | An internal error occurred while handling OS images. GBL will fail to boot.                                                                                                                                                              |
 
 [get_slot_count]: #gbl_efi_boot_control_protocol_getslotcount
 [get_slot_info]: #gbl_efi_boot_control_protocol_getslotinfo

@@ -347,19 +347,39 @@ boot will proceed since it is unlocked.
 
 GBL supports pausing in fastboot after loading, verifying and fixing-up OS. This
 is primarily used to inspect device post-load state for testing and analysis.
-There are two ways to enable this:
+There are two distinct post-load pause stages:
 
-1. Run `fastboot oem gbl-pause-fastboot-after-load` when in pre-load fastboot
-   mode.
+1. **Developer-triggered pause (before `HandleLoadedOs()`):**
+   - Run `fastboot oem gbl-pause-fastboot-after-load` when in pre-load fastboot
+     mode.
+   - Add build option `--@gbl//toolchain:pause_boot_in_fastboot` to bazel. This
+     will force GBL to always pause in fastboot after loading OS.
 
-1. Add build option `--@gbl//toolchain:pause_boot_in_fastboot` to bazel. This
-   will force GBL to always pause in fastboot after loading OS.
+2. **Firmware-triggered pause (after `HandleLoadedOs()`, unlocked devices only):**
+   - Return `EFI_ABORTED` from
+     [`GBL_EFI_BOOT_CONTROL_PROTOCOL.HandleLoadedOs()`][boot_control_protocol]
+     (revision `1.1` or higher) on an unlocked device when firmware decides to
+     abort the OS handoff and drop into post-load fastboot (for debug/diagnostic
+     or factory/bring-up flows such as preserving fail-site state on
+     `HandleLoadedOs()` failures or staging final FDT / kernel command-line
+     artifacts across a normal boot). On locked devices (or when device lock
+     state cannot be determined), `EFI_ABORTED` is treated as a boot failure
+     instead.
 
-`fastboot continue` in this stage of fastboot behaves differently for dev/prod
-build:
+`fastboot continue` in this stage of fastboot behaves as follows:
 
-1. For dev build, `fastboot continue` continues to boot loaded images.
-2. For prod build, `fastboot continue` always triggers a reboot.
+1. For developer-triggered pause (`oem gbl-pause-fastboot-after-load` or
+   `pause_boot_in_fastboot`):
+   - On dev builds, `fastboot continue` proceeds to `HandleLoadedOs()` and boots
+     the loaded images (if `HandleLoadedOs()` returns `EFI_ABORTED` on an
+     unlocked device, GBL then enters the separate firmware-triggered pause so
+     any post-`HandleLoadedOs()` state or staged debug data can be inspected).
+   - On prod builds, `fastboot continue` always triggers a reboot.
+2. For firmware-triggered pause (`HandleLoadedOs()` returning `EFI_ABORTED` on
+   an unlocked device):
+   - `fastboot continue` always triggers a normal reboot on both dev and prod
+     builds, because firmware aborted the OS handoff and may have modified or
+     scrubbed boot state.
 
 ## GBL Fastboot UI
 
