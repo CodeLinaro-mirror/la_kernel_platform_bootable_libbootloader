@@ -2223,13 +2223,12 @@ mod test {
     }
 
     impl ConsoleOutTrace {
-        /// Helper method for concatenating the individual printed characters.
+        /// Helper method for concatenating the recorded output chunks into a single string.
         pub fn as_single_string(&self) -> String {
-            // Due to conversion between the internal UTF-8 representation,
-            // the UTF-16 representation expected by most UEFI protocols,
-            // and the desire not to allocate memory for a conversion buffer,
-            // the Write implementation for SimpleTextOutputProtocol writes a single
-            // character at a time and loops over the entire input string.
+            // To convert from UTF-8 to UEFI's UTF-16 without heap allocation, the `Write`
+            // implementation for `SimpleTextOutputProtocol` batches output into fixed-size stack
+            // chunks and may issue multiple `OutputString` calls (for long strings, embedded NULs,
+            // or separate `write_str` calls).
 
             let mut out = String::with_capacity(self.strings.iter().map(|s| s.len()).sum());
             out.extend(self.strings.iter().map(String::as_str));
