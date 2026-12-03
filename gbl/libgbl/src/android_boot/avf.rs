@@ -24,7 +24,7 @@ use crate::{
     gbl_avb::state::BootStateColor,
     gbl_println, GblOps,
 };
-use avb::{SlotVerifyData, VbmetaVerifyError};
+use avb::{SlotVerifyData, VbmetaDigest, VbmetaVerifyError};
 use bootparams::bootconfig::BootConfigBuilder;
 use core::ffi::CStr;
 use core::fmt::Write;
@@ -40,22 +40,26 @@ use pvmfwconfig::{PvmfwConfEntry, PvmfwConfHeader, NUM_PVMFW_CONFIG_ENTRIES};
 use safemath::SafeNum;
 use zerocopy::FromBytes;
 
-/// Length of a SHA-256 digest rendered as lowercase hex with a NUL terminator.
-const SHA256_HEX_CSTR_SIZE: usize = Sha256::DIGEST_SIZE * 2 + 1;
-
-/// Renders `digest` as a NUL-terminated lowercase hex string.
-///
-/// The consumers read these properties as strings rather than raw bytes:
-/// `try_getprop_str_as_bytes` in trusty/kernel/lib/shared/android_firmware, matching the
-/// reference device tree in trusty/device/arm/generic-arm64/project/avf/test_ref_dt.dts.
-fn sha256_to_hex_cstr(digest: &[u8; Sha256::DIGEST_SIZE]) -> [u8; SHA256_HEX_CSTR_SIZE] {
-    // Zero-initialized, so the final byte is the NUL terminator.
-    let mut encoded = [0u8; SHA256_HEX_CSTR_SIZE];
-    let mut writer = FormattedBytes::new(&mut encoded[..]);
-    for b in digest.iter() {
-        write!(writer, "{b:02x}").unwrap();
+/// Sets property `name` of node `node_path` to `digest` rendered as a NUL-terminated lowercase hex
+/// string.
+fn set_hex_cstr_property<T>(
+    fdt: &mut Fdt<T>,
+    node_path: &str,
+    name: &CStr,
+    digest: &[u8],
+) -> Result<()>
+where
+    T: AsMut<[u8]> + AsRef<[u8]>,
+{
+    let hex_len = digest.len() * 2;
+    let prop = fdt.set_property_placeholder(node_path, name, hex_len + 1)?;
+    let (hex, nul) = prop.split_at_mut(hex_len);
+    let mut writer = FormattedBytes::new(hex);
+    for b in digest {
+        write!(writer, "{b:02x}").expect("FormattedBytes write is infallible");
     }
-    encoded
+    nul.fill(0);
+    Ok(())
 }
 
 fn align_up(size: usize, alignment: usize) -> Result<usize> {
@@ -75,8 +79,8 @@ pub(crate) trait AVFVerificationData {
     /// Returns the vendor hashtree digest if it exists.
     fn vendor_hashtree_digest(&self) -> Option<&[u8]>;
 
-    /// Returns the Sha256 vbmeta digest
-    fn vbmeta_digest_sha256(&self) -> [u8; Sha256::DIGEST_SIZE];
+    /// Returns the vbmeta digest matching `androidboot.vbmeta.digest`
+    fn vbmeta_digest(&self) -> VbmetaDigest;
 
     /// Returns the Sha512 vbmeta digest
     fn vbmeta_digest_sha512(&self) -> [u8; Sha512::DIGEST_SIZE];
@@ -107,8 +111,8 @@ impl AVFVerificationData for SlotVerifyData<'_> {
             .find_map(|data| data.get_property_value(HASHTREE_DIGEST_PROPNAME))
     }
 
-    fn vbmeta_digest_sha256(&self) -> [u8; Sha256::DIGEST_SIZE] {
-        self.calculate_sha256_digest()
+    fn vbmeta_digest(&self) -> VbmetaDigest {
+        self.calculate_vbmeta_digest()
     }
 
     fn vbmeta_digest_sha512(&self) -> [u8; Sha512::DIGEST_SIZE] {
@@ -206,13 +210,14 @@ where
         target_dt.ensure_node(node_path)?;
         target_dt.set_property(node_path, std_props::COMPATIBLE, b"android,firmware\0")?;
         target_dt.set_property(node_path, DEVICE_STATE_PROP, self.device_state())?;
-        let pkey_digest = sha256_to_hex_cstr(&self.pkey_digest()?);
-        target_dt.set_property(node_path, VBMETA_PUBKEY_DIGEST_PROP, &pkey_digest)?;
-        // TODO(b/562426674): The vbmeta digest is hardcoded to SHA-256. A vbmeta image
-        // signed with SHA512_RSA is digested with SHA-512, so the pvmfw comparison
-        // fails there.
-        let vbmeta_digest = sha256_to_hex_cstr(&self.verify_data.vbmeta_digest_sha256());
-        target_dt.set_property(node_path, VBMETA_DIGEST_PROP, &vbmeta_digest)?;
+        set_hex_cstr_property(
+            target_dt,
+            node_path,
+            VBMETA_PUBKEY_DIGEST_PROP,
+            &self.pkey_digest()?,
+        )?;
+        let vbmeta_digest = self.verify_data.vbmeta_digest();
+        set_hex_cstr_property(target_dt, node_path, VBMETA_DIGEST_PROP, vbmeta_digest.as_ref())?;
         target_dt.set_property(node_path, VB_STATE_PROP, self.vb_state())?;
         Ok(())
     }
@@ -623,17 +628,27 @@ pub(crate) mod test {
     struct TestVerifyData<T: AsRef<[u8]>> {
         vendor_digest: Option<T>,
         rollback_index: Option<u64>,
+        vbmeta_digest: VbmetaDigest,
     }
 
     impl<T: AsRef<[u8]>> TestVerifyData<T> {
         fn new(vendor_digest: Option<T>, rollback_index: Option<u64>) -> Self {
-            Self { vendor_digest, rollback_index }
+            Self {
+                vendor_digest,
+                rollback_index,
+                vbmeta_digest: VbmetaDigest::Sha256(digest::<Sha256>(&[10, 11, 12, 13, 14, 15])),
+            }
+        }
+
+        fn with_vbmeta_digest(mut self, vbmeta_digest: VbmetaDigest) -> Self {
+            self.vbmeta_digest = vbmeta_digest;
+            self
         }
     }
 
     impl Default for TestVerifyData<&[u8]> {
         fn default() -> Self {
-            Self { vendor_digest: None, rollback_index: None }
+            Self::new(None, None)
         }
     }
 
@@ -648,12 +663,12 @@ pub(crate) mod test {
             self.vendor_digest.as_ref().map(|t| t.as_ref())
         }
 
-        fn vbmeta_digest_sha512(&self) -> [u8; Sha512::DIGEST_SIZE] {
-            digest::<Sha512>(&[1, 2, 3, 4, 5])
+        fn vbmeta_digest(&self) -> VbmetaDigest {
+            self.vbmeta_digest
         }
 
-        fn vbmeta_digest_sha256(&self) -> [u8; Sha256::DIGEST_SIZE] {
-            digest::<Sha256>(&[10, 11, 12, 13, 14, 15])
+        fn vbmeta_digest_sha512(&self) -> [u8; Sha512::DIGEST_SIZE] {
+            digest::<Sha512>(&[1, 2, 3, 4, 5])
         }
 
         fn public_key_digest<U: Hasher>(
@@ -958,10 +973,15 @@ pub(crate) mod test {
         assert_eq!(fdt.get_property(HOST_DT_AVF_PATH, SK_PUB_KEY_PROP).unwrap(), sk_key);
     }
 
-    #[test]
-    fn test_refdt_avb_prop_values() {
+    /// Returns `digest` as a NUL-terminated lowercase hex string.
+    fn hex_cstr(digest: &[u8]) -> Vec<u8> {
+        digest.iter().map(|b| format!("{b:02x}")).chain(["\0".into()]).collect::<String>().into()
+    }
+
+    fn check_refdt_avb_prop_values(vbmeta_digest: VbmetaDigest) {
         let test_digest = [5u8; 64];
-        let verify_data = TestVerifyData::new(Some(&test_digest), None);
+        let verify_data =
+            TestVerifyData::new(Some(&test_digest), None).with_vbmeta_digest(vbmeta_digest);
         let boot_info = BootInfo::new(true, false, BootStateColor::Orange, &verify_data);
         let base_path = "/";
 
@@ -979,25 +999,52 @@ pub(crate) mod test {
         assert_eq!(refdt.get_property(base_path, VB_STATE_PROP).unwrap(), boot_info.vb_state());
         assert_eq!(
             refdt.get_property(base_path, VBMETA_DIGEST_PROP).unwrap(),
-            &sha256_to_hex_cstr(&boot_info.verify_data.vbmeta_digest_sha256())[..],
+            hex_cstr(vbmeta_digest.as_ref()),
         );
         assert_eq!(
             refdt.get_property(base_path, VBMETA_PUBKEY_DIGEST_PROP).unwrap(),
-            &sha256_to_hex_cstr(&boot_info.pkey_digest().unwrap())[..],
+            hex_cstr(&boot_info.pkey_digest().unwrap()),
         );
     }
 
     #[test]
-    fn test_sha256_to_hex_cstr() {
-        // Covers every nibble value in both the high and low position.
-        let digest = [
+    fn test_refdt_avb_prop_values_sha256() {
+        check_refdt_avb_prop_values(VbmetaDigest::Sha256(digest::<Sha256>(&[10, 11, 12])));
+    }
+
+    #[test]
+    fn test_refdt_avb_prop_values_sha512() {
+        check_refdt_avb_prop_values(VbmetaDigest::Sha512(digest::<Sha512>(&[10, 11, 12])));
+    }
+
+    #[test]
+    fn test_set_hex_cstr_property() {
+        let mut fdt_buf = AlignedBuffer::new(1024, 8);
+        let mut fdt = Fdt::new_empty(&mut fdt_buf[..]).unwrap();
+
+        let sha512 = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0,
+            0xd0, 0xe0, 0xf0, 0xff, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa,
+            0xbb, 0xcc, 0xdd, 0xee, 0xfe, 0xed, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe,
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf1,
+        ];
+        set_hex_cstr_property(&mut fdt, "/", c"digest", &sha512).unwrap();
+        assert_eq!(
+            fdt.get_property("/", c"digest").unwrap(),
+            b"000102030405060708090a0b0c0d0e0f102030405060708090a0b0c0d0e0f0ff\
+              112233445566778899aabbccddeefeeddeadbeefcafebabe123456789abcdef1\0",
+        );
+
+        let sha256 = [
             0x00, 0x01, 0x0a, 0x0f, 0x10, 0x7f, 0x80, 0xa0, 0xab, 0xcd, 0xef, 0xf0, 0xff, 0x12,
             0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0x21, 0x43, 0x65, 0x87, 0xa9, 0xcb, 0xed, 0x0e,
             0xd0, 0x99, 0x66, 0x33,
         ];
+        set_hex_cstr_property(&mut fdt, "/", c"digest", &sha256).unwrap();
         assert_eq!(
-            &sha256_to_hex_cstr(&digest)[..],
-            b"00010a0f107f80a0abcdeff0ff123456789abcde21436587a9cbed0ed0996633\0"
+            fdt.get_property("/", c"digest").unwrap(),
+            b"00010a0f107f80a0abcdeff0ff123456789abcde21436587a9cbed0ed0996633\0",
         );
     }
 
