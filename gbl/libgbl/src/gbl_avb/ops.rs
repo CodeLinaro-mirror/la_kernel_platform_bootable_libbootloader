@@ -20,7 +20,6 @@ use crate::{
         AvbDeviceStatus, AvbPartition, AvbProperty, LoadPartition,
     },
     gbl_println,
-    metrics::GblTime,
     ops::{PartitionBuffer, RngAlgorithm},
     partition::split_partition_suffix,
     GblOps,
@@ -180,7 +179,15 @@ impl<'a, 'b, 'c, 'p, T: GblOps<'p>> GblAvbOps<'a, 'b, 'c, T, T::ReservedMemory> 
                 .map(|p| AvbPartition { name: p.partition_name(), data: p.data() })
         });
 
-        self.gbl_ops.avb_handle_verification_result(status, digest_cstr, properties, partitions)
+        let sw = self.gbl_ops.start_stopwatch();
+        let res = self.gbl_ops.avb_handle_verification_result(
+            status,
+            digest_cstr,
+            properties,
+            partitions,
+        );
+        self.gbl_ops.record_stage_ticks(sw, |m| &mut m.avb_fw_cb_ticks);
+        res
     }
 
     /// Helper for updating rollback indexes after verification is done.
@@ -341,15 +348,24 @@ pub fn query_partition_buffer<'a, G: GblOps<'a>>(
     ops: &G,
     part: LoadPartition,
 ) -> Result<PartitionBuffer<G::ReservedMemory>, Error> {
-    let start = ops.get_time().and_then(|t| t.current_tick().ok());
+    let sw = ops.start_stopwatch();
     let res = ops.get_partition_buffer(part);
-    if matches!(res, Ok(PartitionBuffer::Preloaded(_)))
-        && let Some(start) = start
-        && let Some(delta) = ops.get_time().and_then(|t| t.elapsed_ticks(start).ok())
-        && let Some(mut metrics) = ops.get_metrics()
-    {
-        metrics.add_io_timing_ticks(part.name(), delta);
+    if matches!(res, Ok(PartitionBuffer::Preloaded(_))) {
+        ops.record_io_timing(part.name(), sw);
     }
+    res
+}
+
+/// Reads from a partition synchronously and records the elapsed I/O ticks.
+fn read_partition_timed<'a>(
+    ops: &mut impl GblOps<'a>,
+    part: &str,
+    offset: u64,
+    buffer: &mut [u8],
+) -> IoResult<()> {
+    let sw = ops.start_stopwatch();
+    let res = ops.read_from_partition_sync(part, offset, buffer).map_err(map_read_err);
+    ops.record_io_timing(part, sw);
     res
 }
 
@@ -416,23 +432,12 @@ impl<'a, 'b, 'c, 'p, T: GblOps<'p>> AvbOps<'a> for GblAvbOps<'a, 'b, 'c, T, T::R
             calculate_partition_read_range(partition_size.into(), offset, buffer.len())?;
         let read_size = read_range.len();
 
-        let start = self.gbl_ops.get_time().and_then(|t| t.current_tick().ok());
-        let result = self
-            .gbl_ops
-            .read_from_partition_sync(
-                part_str,
-                read_range.start.try_into().unwrap(),
-                &mut buffer[..read_size],
-            )
-            .map_err(map_read_err);
-        if let Some(start) = start
-            && let Some(delta) = self.gbl_ops.get_time().and_then(|t| t.elapsed_ticks(start).ok())
-            && let Some(mut metrics) = self.gbl_ops.get_metrics()
-        {
-            metrics.add_io_timing_ticks(part_str, delta);
-        }
-
-        result?;
+        read_partition_timed(
+            self.gbl_ops,
+            part_str,
+            read_range.start.try_into().unwrap(),
+            &mut buffer[..read_size],
+        )?;
         Ok(read_size)
     }
 
@@ -451,18 +456,7 @@ impl<'a, 'b, 'c, 'p, T: GblOps<'p>> AvbOps<'a> for GblAvbOps<'a, 'b, 'c, T, T::R
             PartitionBufferState::ToLoad(v) => {
                 let out = v.get_mut(..num_bytes).ok_or(IoError::RangeOutsidePartition)?;
                 let part_str = cstr_to_str(partition, IoError::NoSuchPartition)?;
-                let start = self.gbl_ops.get_time().and_then(|t| t.current_tick().ok());
-                let result =
-                    self.gbl_ops.read_from_partition_sync(part_str, 0, out).map_err(map_read_err);
-                if let Some(start) = start
-                    && let Some(delta) =
-                        self.gbl_ops.get_time().and_then(|t| t.elapsed_ticks(start).ok())
-                    && let Some(mut metrics) = self.gbl_ops.get_metrics()
-                {
-                    metrics.add_io_timing_ticks(part_str, delta);
-                }
-
-                result?;
+                read_partition_timed(self.gbl_ops, part_str, 0, out)?;
                 // Note: we only take from v after everything is successful. If we take first and
                 // then there is error and we return early, the buffer is lost.
                 let buf = &mut take(v)[..num_bytes];

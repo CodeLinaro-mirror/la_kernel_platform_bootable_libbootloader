@@ -130,7 +130,8 @@ pub fn android_load_verify_fixup<'a, 'b>(
         }
     }
 
-    let start = ops.get_time().and_then(|t| t.current_tick().ok());
+    let io_before_avb = ops.get_metrics().map(|m| m.total_io_ticks());
+    let sw = ops.start_stopwatch();
 
     #[allow(unused_mut)]
     let mut res = avb_verify_slot(ops, slot, &mut partitions_to_verify);
@@ -153,11 +154,14 @@ pub fn android_load_verify_fixup<'a, 'b>(
         }
     }
 
-    if let Some(start) = start
-        && let Some(delta) = ops.get_time().and_then(|t| t.elapsed_ticks(start).ok())
+    if let Some(ticks) = sw.elapsed_ticks(ops.get_time())
         && let Some(mut metrics) = ops.get_metrics()
     {
-        metrics.add_avb_ticks(delta);
+        metrics.add_avb_ticks(ticks);
+        if let Some(io_before_avb) = io_before_avb {
+            let avb_io = metrics.total_io_ticks().saturating_sub(io_before_avb);
+            metrics.add_avb_io_ticks(avb_io);
+        }
     }
 
     let (verify_data, status, unlocked) = res?;
@@ -168,7 +172,11 @@ pub fn android_load_verify_fixup<'a, 'b>(
 
     let images = android_load_verified(ops, slot, unlocked, is_recovery, &verify_data)?;
 
+    let sw = ops.start_stopwatch();
     let kernel = LoadedKernel::load(images.kernel, kernel)?;
+    ops.record_stage_ticks(sw, |m| &mut m.kernel_load_ticks);
+
+    let sw = ops.start_stopwatch();
     let ramdisk_len = ramdisk_load(&images.ramdisks[..], ramdisk)?;
 
     // Updates bootconfig with AVB results and GBL metadata.
@@ -209,17 +217,22 @@ pub fn android_load_verify_fixup<'a, 'b>(
             .clone_from_slice(images.vendor_bootconfig);
         Ok(images.vendor_bootconfig.len())
     })?;
+    ops.record_stage_ticks(sw, |m| &mut m.ramdisk_ticks);
 
     // Fixes up FDT.
 
+    let sw = ops.start_stopwatch();
     let (selected, _) = fdt_select(ops, &images, scratch)?;
+    ops.record_stage_ticks(sw, |m| &mut m.dt_select_ticks);
 
     let mut fdt = match &selected {
         Some(selected) => {
+            let sw = ops.start_stopwatch();
             let mut fdt = Fdt::new_from_init(&mut fdt_load[..], selected.base_dt.dt)?;
             gbl_println!(ops, "Applying {} overlays", selected.overlays.len());
             fdt.multioverlay_apply(selected.overlays.iter().map(|c| c.dt))?;
             gbl_println!(ops, "Overlays applied");
+            ops.record_stage_ticks(sw, |m| &mut m.dt_overlay_ticks);
             fdt
         }
         // TODO(b/555762992): This is a stopgap that fakes an empty device tree so the existing
@@ -239,6 +252,7 @@ pub fn android_load_verify_fixup<'a, 'b>(
 
     // Builds the FDT commandline. Reserves 1024 bytes for separators, kernel command line fixup
     // and FDT fixup.
+    let sw = ops.start_stopwatch();
     fdt_build_bootargs(
         ops,
         &mut fdt,
@@ -247,11 +261,13 @@ pub fn android_load_verify_fixup<'a, 'b>(
         boot_items.as_ref(),
         1024,
     )?;
+    ops.record_stage_ticks(sw, |m| &mut m.dt_fixup_ticks);
 
     // Builds pvmfw now that device trees are selected, so that its configuration includes the
     // selected VMDTBO, and describes it in the FDT.
     let avf_enabled = !images.pvmfw.is_empty();
     if avf_enabled {
+        let sw = ops.start_stopwatch();
         let vmdtbo = selected.as_ref().and_then(|v| v.vmdtbo).map_or(&[][..], |v| v.dt);
         let mut pvmfw_buffer = ops.get_boot_buffer(BootBufferType::PvmfwData)?;
         let (pvmfw, pvmfw_bin_len) = pvmfw_load(
@@ -263,6 +279,7 @@ pub fn android_load_verify_fixup<'a, 'b>(
             vmdtbo,
         )?;
         avf_fixup_host_dt(ops, &mut fdt, pvmfw, pvmfw_bin_len, &verify_data)?;
+        ops.record_stage_ticks(sw, |m| &mut m.avf_ticks);
     }
 
     let selected_metadata = selected.map(|v| v.into_metadata());
@@ -277,6 +294,7 @@ pub fn android_load_verify_fixup<'a, 'b>(
     drop(partitions_to_verify);
     ops.sync_partition_buffer(false)?;
 
+    let sw = ops.start_stopwatch();
     // Looking up /chosen walks every node before it, which takes milliseconds on large device
     // trees, so look it up once for all of its updates below.
     let mut chosen = fdt.find_or_add_node_mut(NODE_CHOSEN)?;
@@ -294,6 +312,7 @@ pub fn android_load_verify_fixup<'a, 'b>(
     fdt.shrink_to_fit()?;
     ops.fixup_device_tree(fdt.as_mut())?;
     // The FDT is not resized after the fixup, so that totalsize reported by FW is preserved.
+    ops.record_stage_ticks(sw, |m| &mut m.dt_fixup_ticks);
 
     // Finalize and fixup bootconfig.
     let bootconfig_sz = finalize_bootconfig(
@@ -409,13 +428,23 @@ fn add_perf_metrics(
     metrics: &GblMetrics,
     time: &impl GblTime,
 ) -> Result<()> {
-    if let Some(start) = metrics.start_tick
-        && let Ok(ticks) = time.elapsed_ticks(start)
-    {
-        builder.add_item("androidboot.gbl.perf.boot_time", time.ticks_to_us(ticks))?;
-    }
-    if let Some(ticks) = metrics.avb_ticks {
-        builder.add_item("androidboot.gbl.perf.avb", time.ticks_to_us(ticks))?;
+    let boot_time = metrics.start_tick.and_then(|start| time.elapsed_ticks(start).ok());
+    let stages = [
+        ("androidboot.gbl.perf.boot_time", boot_time),
+        ("androidboot.gbl.perf.avb", metrics.avb_ticks),
+        ("androidboot.gbl.perf.avb_fw_cb", metrics.avb_fw_cb_ticks),
+        ("androidboot.gbl.perf.avb_io", metrics.avb_io_ticks),
+        ("androidboot.gbl.perf.kernel_load", metrics.kernel_load_ticks),
+        ("androidboot.gbl.perf.dt_select", metrics.dt_select_ticks),
+        ("androidboot.gbl.perf.dt_overlay", metrics.dt_overlay_ticks),
+        ("androidboot.gbl.perf.dt_fixup", metrics.dt_fixup_ticks),
+        ("androidboot.gbl.perf.ramdisk", metrics.ramdisk_ticks),
+        ("androidboot.gbl.perf.avf", metrics.avf_ticks),
+    ];
+    for (key, ticks) in stages {
+        if let Some(ticks) = ticks {
+            builder.add_item(key, time.ticks_to_us(ticks))?;
+        }
     }
     for (name, ticks) in metrics.io_timings_ticks.iter() {
         if STANDARD_PARTITIONS.iter().any(|p| p.name() == name) {
@@ -455,6 +484,7 @@ fn finalize_bootconfig<'b, 'c>(
     selected_dt_metadata: Option<&SelectedDtComponentsMetadata>,
     boot_items: Option<BootItemContainer<'c>>,
 ) -> Result<usize> {
+    let sw = ops.start_stopwatch();
     if avf_enabled {
         let vmdtbo = selected_dt_metadata.and_then(|v| v.vmdtbo.as_ref());
         avf_update_bootconfig(ops, &mut builder, vmdtbo)?;
@@ -499,6 +529,7 @@ fn finalize_bootconfig<'b, 'c>(
     builder.add_raw_lines_with(|bytes, out| {
         Ok(ops.fixup_bootconfig(bytes, out)?.map(|slice| slice.len()).unwrap_or(0))
     })?;
+    ops.record_stage_ticks(sw, |m| &mut m.ramdisk_ticks);
 
     if let Some(metrics) = ops.get_metrics()
         && let Some(time) = ops.get_time()
@@ -813,10 +844,11 @@ pub(crate) mod tests {
     use libtestutils::AlignedBuffer;
     use std::{
         ascii::escape_default,
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::{BTreeMap, HashMap},
         ffi::CString,
         path::Path,
+        rc::Rc,
         str::from_utf8,
         string::String,
     };
@@ -3524,8 +3556,15 @@ pub(crate) mod tests {
     fn test_add_perf_metrics() {
         let mut buffer = vec![0u8; 1024];
         let mut builder = BootConfigBuilder::new(&mut buffer[..]).unwrap();
-        let mut metrics =
-            GblMetrics { start_tick: Some(100), avb_ticks: Some(200), ..Default::default() };
+        let mut metrics = GblMetrics::new(Some(100));
+        metrics.add_avb_ticks(500);
+        GblMetrics::add_ticks(&mut metrics.avb_fw_cb_ticks, 120);
+        metrics.add_avb_io_ticks(180);
+        GblMetrics::add_ticks(&mut metrics.kernel_load_ticks, 11);
+        GblMetrics::add_ticks(&mut metrics.dt_select_ticks, 22);
+        GblMetrics::add_ticks(&mut metrics.dt_overlay_ticks, 33);
+        GblMetrics::add_ticks(&mut metrics.dt_fixup_ticks, 44);
+        GblMetrics::add_ticks(&mut metrics.ramdisk_ticks, 55);
         metrics.add_io_timing_ticks("boot", 300);
         let time = FakeGblTime::new(vec![1000]);
 
@@ -3536,10 +3575,158 @@ pub(crate) mod tests {
         assert_eq!(
             &bootconfig[..content_len],
             b"androidboot.gbl.perf.boot_time=900
-androidboot.gbl.perf.avb=200
+androidboot.gbl.perf.avb=500
+androidboot.gbl.perf.avb_fw_cb=120
+androidboot.gbl.perf.avb_io=180
+androidboot.gbl.perf.kernel_load=11
+androidboot.gbl.perf.dt_select=22
+androidboot.gbl.perf.dt_overlay=33
+androidboot.gbl.perf.dt_fixup=44
+androidboot.gbl.perf.ramdisk=55
 androidboot.gbl.perf.io.boot=300
 "
         );
+    }
+
+    /// Parses `androidboot.gbl.perf.*` entries from bootconfig into a key -> value map.
+    fn parse_perf_metrics(bootconfig: &str) -> BTreeMap<&str, u64> {
+        bootconfig
+            .lines()
+            .filter_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                k.starts_with("androidboot.gbl.perf.").then(|| (k, v.parse::<u64>().unwrap()))
+            })
+            .collect()
+    }
+
+    fn run_android_load_verify_fixup_perf_test(with_avf: bool) {
+        const ENTRY_TICK: u64 = 1_000;
+        const PRE_LOAD_TICKS: u64 = 200_000;
+        const PRELOAD_WAIT_TICKS: u64 = 50_000;
+        const PRE_AVB_VIRTUAL_WAIT_TICKS: u64 = 70_000;
+        const FW_CB_WAIT_TICKS: u64 = 10_000_000;
+        const CLOCK_STEP: u64 = 10;
+
+        let mut storage = FakeGblOpsStorage::default();
+        let boot_img = read_test_data("android/boot_v2_a.img");
+        storage.add_raw_device(c"boot_a", boot_img.clone());
+        storage.add_raw_device(c"vbmeta_a", read_test_data("android/vbmeta_disabled.img"));
+        if with_avf {
+            let (pvmfw_part, _) =
+                dummy_pvmfw_partition(TEST_PVMFW_FILL_VALUE, TEST_PVMFW_FILL_COUNT);
+            storage.add_raw_device(c"pvmfw_a", pvmfw_part);
+        }
+
+        // Simulate time elapsed between bootloader entry and `android_load_verify_fixup`
+        // (e.g., GPT scan, boot buffers, misc/BCB read, and slot selection).
+        let clock = Rc::new(Cell::new(ENTRY_TICK + PRE_LOAD_TICKS));
+        let boot_preloaded = RefCell::new(boot_img);
+        let virt_preloaded = RefCell::new(vec![0u8; 64]);
+        let pre_avb_queried = Cell::new(false);
+        let virt_part = SpecializedPartition {
+            name: PartitionName::try_from("virt").unwrap(),
+            verification: Some(Verification::IfExists),
+            fdr: Fdr::No,
+            critical: Critical::No,
+        };
+        let clock_for_part = Rc::clone(&clock);
+        let get_partition_buffer_handler = |part: LoadPartition| match part {
+            LoadPartition::Boot => {
+                clock_for_part.set(clock_for_part.get() + PRELOAD_WAIT_TICKS);
+                Ok(PartitionBuffer::Preloaded(into_refmut_bytes(boot_preloaded.borrow_mut())))
+            }
+            // Optional virtual partition absent from disk: queried upfront before `avb_verify_slot`
+            // (incurring the preload wait) and re-queried as a cache hit inside `avb_verify_slot`.
+            // Its pre-AVB wait must not be subtracted from `perf.avb`.
+            LoadPartition::PlatformSpecific(p) if p.name.as_str() == "virt" => {
+                if !pre_avb_queried.replace(true) {
+                    clock_for_part.set(clock_for_part.get() + PRE_AVB_VIRTUAL_WAIT_TICKS);
+                }
+                Ok(PartitionBuffer::Preloaded(into_refmut_bytes(virt_preloaded.borrow_mut())))
+            }
+            _ => Err(Error::NotFound),
+        };
+
+        let pvmfw_data = RefCell::new(AlignedBuffer::new(KiB!(32), PVMFW_DATA_ALIGNMENT));
+        let get_boot_buffer_handler = |ty: BootBufferType| {
+            assert_eq!(ty, BootBufferType::PvmfwData);
+            Ok(into_refmut_bytes(pvmfw_data.borrow_mut()))
+        };
+
+        let clock_for_fw_cb = Rc::clone(&clock);
+        let mut fw_cb_handler = |_,
+                                 _: Option<&CStr>,
+                                 _: Option<Vec<AvbProperty<'_>>>,
+                                 _: Option<Vec<AvbPartition<'_>>>| {
+            clock_for_fw_cb.set(clock_for_fw_cb.get() + FW_CB_WAIT_TICKS);
+            Ok(())
+        };
+
+        let mut ops = default_test_gbl_ops(&storage);
+        ops.avb_ops.rollbacks = HashMap::from([(0, Ok(0))]);
+        ops.avb_device_status.is_unlocked = true;
+        ops.avb_partition_attributes = Some(Ok(vec![virt_part]));
+        ops.avf_is_supported = with_avf;
+        ops.avf_vendor_dice_handover = Some(&DUMMY_VENDOR_HANDOVER[..]);
+        ops.get_partition_buffer_handler = Some(&get_partition_buffer_handler);
+        ops.get_boot_buffer_handler = Some(&get_boot_buffer_handler);
+        ops.avb_handle_verification_result = Some(&mut fw_cb_handler);
+        ops.time = Some(FakeGblTime::from_clock(Rc::clone(&clock), CLOCK_STEP));
+        ops.metrics = Some(RefCell::new(GblMetrics::new(Some(ENTRY_TICK))));
+
+        let mut buffers = TestBootBuffer::new();
+        let (ramdisk, _, _) =
+            android_load_verify_fixup(&mut ops, Some(slot('a')), false, buffers.get()).unwrap();
+
+        let bootconfig = extract_bootconfig(ramdisk).unwrap();
+        let perf = parse_perf_metrics(bootconfig);
+
+        assert!(
+            perf["androidboot.gbl.perf.boot_time"]
+                >= PRE_LOAD_TICKS
+                    + FW_CB_WAIT_TICKS
+                    + PRELOAD_WAIT_TICKS
+                    + PRE_AVB_VIRTUAL_WAIT_TICKS
+        );
+        assert!(perf["androidboot.gbl.perf.avb"] >= FW_CB_WAIT_TICKS + PRELOAD_WAIT_TICKS);
+        assert!(perf["androidboot.gbl.perf.avb_fw_cb"] >= FW_CB_WAIT_TICKS);
+        assert!(perf["androidboot.gbl.perf.avb_io"] >= PRELOAD_WAIT_TICKS);
+        // `perf.avb_io` covers only I/O inside `avb_verify_slot`, not the 70k pre-AVB upfront
+        // `query_partition_buffer` wait for the optional virtual partition.
+        assert!(
+            perf["androidboot.gbl.perf.avb_io"] < PRELOAD_WAIT_TICKS + PRE_AVB_VIRTUAL_WAIT_TICKS
+        );
+        assert!(perf["androidboot.gbl.perf.io.boot"] >= PRELOAD_WAIT_TICKS);
+        // Downstream consumers can subtract `avb_fw_cb` and `avb_io` from `avb` for pure AVB time.
+        let pure_avb = perf["androidboot.gbl.perf.avb"]
+            - perf["androidboot.gbl.perf.avb_fw_cb"]
+            - perf["androidboot.gbl.perf.avb_io"];
+        assert!(pure_avb > 0);
+        assert!(pure_avb < PRELOAD_WAIT_TICKS);
+        for key in [
+            "androidboot.gbl.perf.kernel_load",
+            "androidboot.gbl.perf.dt_select",
+            "androidboot.gbl.perf.dt_overlay",
+            "androidboot.gbl.perf.dt_fixup",
+            "androidboot.gbl.perf.ramdisk",
+        ] {
+            assert!(perf[key] >= CLOCK_STEP, "missing or zero {key}: {perf:?}");
+        }
+        if with_avf {
+            assert!(perf["androidboot.gbl.perf.avf"] >= CLOCK_STEP);
+        } else {
+            assert!(!perf.contains_key("androidboot.gbl.perf.avf"));
+        }
+    }
+
+    #[test]
+    fn test_android_load_verify_fixup_perf_metrics_with_avf() {
+        run_android_load_verify_fixup_perf_test(true);
+    }
+
+    #[test]
+    fn test_android_load_verify_fixup_perf_metrics_without_avf() {
+        run_android_load_verify_fixup_perf_test(false);
     }
 
     #[test]

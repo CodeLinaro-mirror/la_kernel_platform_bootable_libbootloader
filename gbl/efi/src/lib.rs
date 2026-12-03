@@ -58,7 +58,10 @@ use {
     core::convert::Infallible,
     efi::{efi_println, report_error_and_reset, EfiEntry},
     libbuild_number::{format_build_fingerprint, format_build_vcs_info},
-    libgbl::{Os, Result},
+    libgbl::{
+        metrics::{GblMetrics, GblTime},
+        Os, Result,
+    },
     utils::loaded_image_path,
 };
 
@@ -103,6 +106,8 @@ fn get_target_os(_entry: &EfiEntry, _disks: &[EfiGblDisk]) -> TargetOs {
 #[cfg(not(test))]
 pub fn app_main(entry: EfiEntry) -> Result<Infallible> {
     use libutils::get_sp;
+    let time = utils::EfiTime::open(&entry);
+    let metrics = GblMetrics::new(time.as_ref().and_then(|t| t.current_tick().ok()));
     efi_println!(entry, "**** Generic Bootloader (GBL) ****");
     efi_println!(entry, "Fingerprint: {}", format_build_fingerprint!());
     efi_println!(entry, "VCS info: {}", format_build_vcs_info!());
@@ -122,14 +127,16 @@ pub fn app_main(entry: EfiEntry) -> Result<Infallible> {
                 128 * 1024 * 1024,
             )?
             .leak();
-            let mut ops = Ops::new(&entry, &disks[..], Some(Os::Fuchsia), get_sp());
+            let mut ops = Ops::new(&entry, &disks[..], Some(Os::Fuchsia), get_sp())
+                .with_metrics(time, metrics);
             let images = fuchsia_boot::efi_fuchsia_load(&mut ops, load)?;
             drop(disks);
             fuchsia_boot::efi_fuchsia_boot(entry, images)
         }
         TargetOs::Android => {
             let load = utils::get_boot_buffer(&entry)?;
-            let mut ops = Ops::new(&entry, &disks[..], Some(Os::Android), get_sp());
+            let mut ops = Ops::new(&entry, &disks[..], Some(Os::Android), get_sp())
+                .with_metrics(time, metrics);
             let (ramdisk, fdt, kernel, remains) = android_boot::efi_android_load(&mut ops, load)?;
             drop(disks);
             android_boot::efi_android_boot(entry, kernel, ramdisk, fdt, remains)

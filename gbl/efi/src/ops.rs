@@ -35,7 +35,6 @@ use efi::{
         gbl_efi_fastboot::GblFastbootProtocol,
         gbl_efi_os_configuration::GblOsConfigurationProtocol,
         random_number_generator::{get_rng_bytes, RngAlgorithm as EfiRngAlgorithm},
-        timestamp::TimestampProtocol,
         Protocol, Versioned,
     },
     utils::{find_fdt_configuration_table, parse_fw_api_level},
@@ -182,17 +181,6 @@ impl<'a, 'b> Ops<'a, 'b> {
         os: Option<Os>,
         base_sp: usize,
     ) -> Self {
-        let time = if cfg!(not(test)) {
-            efi_entry
-                .system_table()
-                .boot_services()
-                .find_first_and_open::<TimestampProtocol>()
-                .ok()
-                .and_then(|ts| EfiTime::new(ts).ok())
-        } else {
-            None
-        };
-        let start_tick = time.as_ref().and_then(|t| t.current_tick().ok());
         Self {
             efi_entry,
             disks,
@@ -201,9 +189,17 @@ impl<'a, 'b> Ops<'a, 'b> {
             os,
             base_sp,
             pause_fastboot: false,
-            time,
-            metrics: Mutex::new(GblMetrics::new(start_tick)),
+            time: None,
+            metrics: Mutex::new(GblMetrics::default()),
         }
+    }
+
+    /// Attaches an [`EfiTime`] instance and [`GblMetrics`] initialized at bootloader entry.
+    #[cfg(not(test))]
+    pub(crate) fn with_metrics(mut self, time: Option<EfiTime<'a>>, metrics: GblMetrics) -> Self {
+        self.time = time;
+        self.metrics = Mutex::new(metrics);
+        self
     }
 
     /// Gets the EFI FDT.
@@ -1143,7 +1139,11 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
     }
 
     fn get_metrics(&self) -> Option<impl DerefMut<Target = GblMetrics> + '_> {
-        Some(self.metrics.lock())
+        let metrics = self.metrics.try_lock();
+        if metrics.is_none() {
+            efi_println!(self.efi_entry, "WARNING: GBL metrics are busy, dropping sample");
+        }
+        metrics
     }
 }
 
@@ -3021,6 +3021,20 @@ mod test {
     #[test]
     fn test_reboot_fastboot_one_shot_reset_data() {
         test_reboot_reset_data(RebootMode::Fastboot, true, "fastboot", 0x01);
+    }
+
+    #[test]
+    fn test_get_metrics_busy_returns_none() {
+        let mut mock_efi = MockEfi::new();
+        mock_efi.con_out.expect_write_str().returning(|_| Ok(()));
+        let installed = mock_efi.install();
+        let ops = Ops::new(installed.entry(), &[], None, 0);
+
+        let guard = ops.get_metrics();
+        assert!(guard.is_some());
+        assert!(ops.get_metrics().is_none());
+        drop(guard);
+        assert!(ops.get_metrics().is_some());
     }
 
     #[test]

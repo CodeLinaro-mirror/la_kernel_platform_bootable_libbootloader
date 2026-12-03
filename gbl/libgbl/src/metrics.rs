@@ -34,14 +34,64 @@ pub trait GblTime {
     fn ticks_to_us(&self, ticks: u64) -> u64;
 }
 
+/// Local stopwatch backed by [`GblTime`].
+///
+/// Captures a start tick on [`start`](Self::start) and computes elapsed hardware ticks on
+/// [`elapsed_ticks`](Self::elapsed_ticks) without holding a borrow on `GblOps` or a metrics lock.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Stopwatch(Option<u64>);
+
+impl Stopwatch {
+    /// Creates a stopwatch started at the current tick of `time`.
+    pub fn start(time: Option<&impl GblTime>) -> Self {
+        Self(time.and_then(|t| t.current_tick().ok()))
+    }
+
+    /// Returns the hardware ticks elapsed since [`start`](Self::start), or `None` if time is
+    /// unavailable.
+    pub fn elapsed_ticks(&self, time: Option<&impl GblTime>) -> Option<u64> {
+        time?.elapsed_ticks(self.0?).ok()
+    }
+}
+
 /// Container for GBL metrics data.
 #[derive(Default)]
 pub struct GblMetrics {
-    /// Start tick captured at entry.
+    /// Start tick captured at bootloader entry.
     pub start_tick: Option<u64>,
 
-    /// AVB verification time in hardware ticks.
+    /// Outer AVB verification time in hardware ticks (`avb_verify_slot`).
     pub avb_ticks: Option<u64>,
+
+    /// Firmware verification-result callback time in hardware ticks
+    /// (`avb_handle_verification_result`).
+    pub avb_fw_cb_ticks: Option<u64>,
+
+    /// Partition I/O time recorded during `avb_verify_slot` in hardware ticks.
+    pub avb_io_ticks: Option<u64>,
+
+    /// Kernel decompression/copy and header parsing time in hardware ticks (`LoadedKernel::load`).
+    pub kernel_load_ticks: Option<u64>,
+
+    /// Device tree table/FIT parsing and selection time in hardware ticks (`fdt_select`).
+    pub dt_select_ticks: Option<u64>,
+
+    /// Base FDT initialization and overlay application time in hardware ticks
+    /// (`multioverlay_apply`).
+    pub dt_overlay_ticks: Option<u64>,
+
+    /// Device tree `/chosen` setup, bootargs fixup, and firmware FDT fixup time in hardware ticks.
+    pub dt_fixup_ticks: Option<u64>,
+
+    /// Ramdisk copy and bootconfig construction/fixup time in hardware ticks.
+    pub ramdisk_ticks: Option<u64>,
+
+    /// AVF/pvmfw loading and host device tree fixup time in hardware ticks.
+    pub avf_ticks: Option<u64>,
+
+    /// Cumulative partition I/O ticks across all partitions (independent of `io_timings_ticks`
+    /// capacity).
+    total_io_ticks: u64,
 
     /// Per-partition I/O timings in hardware ticks: (Partition Name, Timing).
     pub io_timings_ticks:
@@ -54,13 +104,29 @@ impl GblMetrics {
         Self { start_tick, ..Default::default() }
     }
 
+    /// Adds `ticks` to a saturating stage counter.
+    pub fn add_ticks(counter: &mut Option<u64>, ticks: u64) {
+        *counter = Some(counter.unwrap_or(0).saturating_add(ticks));
+    }
+
     /// Records AVB verification time.
     pub fn add_avb_ticks(&mut self, ticks: u64) {
-        self.avb_ticks = Some(self.avb_ticks.unwrap_or(0).saturating_add(ticks));
+        Self::add_ticks(&mut self.avb_ticks, ticks);
+    }
+
+    /// Records partition I/O ticks observed during `avb_verify_slot`.
+    pub fn add_avb_io_ticks(&mut self, ticks: u64) {
+        Self::add_ticks(&mut self.avb_io_ticks, ticks);
+    }
+
+    /// Returns cumulative partition I/O ticks across all recorded I/O operations.
+    pub fn total_io_ticks(&self) -> u64 {
+        self.total_io_ticks
     }
 
     /// Records an incremental duration for a specific partition I/O.
     pub fn add_io_timing_ticks(&mut self, name: &str, ticks: u64) {
+        self.total_io_ticks = self.total_io_ticks.saturating_add(ticks);
         let base_name = split_partition_suffix(name).map(|(base, _)| base).unwrap_or(name);
 
         if let Some((_, timing)) =
@@ -93,6 +159,25 @@ pub type FirmwareVersionMetrics = ArrayVec<(&'static str, FirmwareVersion), 32>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::test::FakeGblTime;
+
+    #[test]
+    fn test_stopwatch_elapsed_ticks() {
+        let time = FakeGblTime::new(vec![100, 145]);
+        let sw = Stopwatch::start(Some(&time));
+
+        assert_eq!(sw.elapsed_ticks(Some(&time)), Some(45));
+    }
+
+    #[test]
+    fn test_stopwatch_no_time() {
+        let sw = Stopwatch::start(None::<&FakeGblTime>);
+        assert_eq!(sw.elapsed_ticks(None::<&FakeGblTime>), None);
+
+        let time = FakeGblTime::new(vec![100]);
+        let sw = Stopwatch::start(Some(&time));
+        assert_eq!(sw.elapsed_ticks(None::<&FakeGblTime>), None);
+    }
 
     #[test]
     fn test_gbl_metrics_new() {
@@ -100,6 +185,15 @@ mod tests {
 
         assert_eq!(metrics.start_tick, Some(100));
         assert_eq!(metrics.avb_ticks, None);
+        assert_eq!(metrics.avb_fw_cb_ticks, None);
+        assert_eq!(metrics.avb_io_ticks, None);
+        assert_eq!(metrics.kernel_load_ticks, None);
+        assert_eq!(metrics.dt_select_ticks, None);
+        assert_eq!(metrics.dt_overlay_ticks, None);
+        assert_eq!(metrics.dt_fixup_ticks, None);
+        assert_eq!(metrics.ramdisk_ticks, None);
+        assert_eq!(metrics.avf_ticks, None);
+        assert_eq!(metrics.total_io_ticks(), 0);
         assert!(metrics.io_timings_ticks.is_empty());
     }
 
@@ -124,6 +218,16 @@ mod tests {
     }
 
     #[test]
+    fn test_add_avb_io_ticks() {
+        let mut metrics = GblMetrics::default();
+
+        metrics.add_avb_io_ticks(120);
+        metrics.add_avb_io_ticks(80);
+
+        assert_eq!(metrics.avb_io_ticks, Some(200));
+    }
+
+    #[test]
     fn test_add_io_timing_ticks() {
         let mut metrics = GblMetrics::default();
 
@@ -131,6 +235,7 @@ mod tests {
         metrics.add_io_timing_ticks("boot", 200);
         metrics.add_io_timing_ticks("vendor_boot", 50);
 
+        assert_eq!(metrics.total_io_ticks(), 350);
         assert_eq!(
             metrics.io_timings_ticks.as_slice(),
             [("boot".try_into().unwrap(), 300), ("vendor_boot".try_into().unwrap(), 50)]
@@ -144,6 +249,7 @@ mod tests {
         metrics.add_io_timing_ticks("boot", u64::MAX - 50);
         metrics.add_io_timing_ticks("boot", 100);
 
+        assert_eq!(metrics.total_io_ticks(), u64::MAX);
         assert_eq!(metrics.io_timings_ticks.as_slice(), [("boot".try_into().unwrap(), u64::MAX)]);
     }
 
@@ -154,6 +260,7 @@ mod tests {
         metrics.add_io_timing_ticks("boot_a", 100);
         metrics.add_io_timing_ticks("boot_b", 200);
 
+        assert_eq!(metrics.total_io_ticks(), 300);
         assert_eq!(metrics.io_timings_ticks.as_slice(), [("boot".try_into().unwrap(), 300)]);
     }
 }

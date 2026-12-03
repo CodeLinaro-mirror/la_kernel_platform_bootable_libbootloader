@@ -255,6 +255,17 @@ impl<'a> EfiTime<'a> {
             _marker: PhantomData,
         })
     }
+
+    /// Opens `EFI_TIMESTAMP_PROTOCOL` and creates an `EfiTime` instance.
+    #[cfg(not(test))]
+    pub(crate) fn open(entry: &'a EfiEntry) -> Option<Self> {
+        entry
+            .system_table()
+            .boot_services()
+            .find_first_and_open::<TimestampProtocol>()
+            .ok()
+            .and_then(|ts| Self::new(ts).ok())
+    }
 }
 
 impl GblTime for EfiTime<'_> {
