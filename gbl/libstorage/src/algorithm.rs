@@ -20,7 +20,7 @@ use libgblutils::aligned_subslice;
 use safemath::SafeNum;
 
 /// Reads from a range at block boundary to an aligned buffer.
-async fn read_aligned_all<'a>(
+pub(crate) async fn read_aligned_all<'a>(
     io: &impl BlockIo,
     offset: u64,
     out: impl Into<&'a mut UninitSlice>,
@@ -182,7 +182,11 @@ pub(crate) async fn read_async<'a>(
 }
 
 /// Write bytes from aligned buffer to a block boundary range.
-async fn write_aligned_all(io: &impl BlockIo, offset: u64, data: &mut [u8]) -> Result<()> {
+pub(crate) async fn write_aligned_all(
+    io: &impl BlockIo,
+    offset: u64,
+    data: &mut [u8],
+) -> Result<()> {
     let blk_offset = check_range(io.info(), offset, &mut *data)?.try_into()?;
     try_until_resources_available!(io.write_blocks(blk_offset, data))
 }
