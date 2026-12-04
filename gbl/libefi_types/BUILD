@@ -112,6 +112,7 @@ rust_library(
     crate_name = "efi_types",
     data = [":efi_defs_genrule"],
     deps = [
+        "@gbl//libutils",
         "@spin",
         "@zerocopy",
     ],
@@ -122,6 +123,7 @@ rust_test(
     crate = ":libefi_types",
     crate_features = ["mocks"],
     deps = [
+        "@itertools",
         "@mockall",
     ],
 )
