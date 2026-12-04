@@ -254,7 +254,8 @@ impl SlotSuffixMask {
 }
 
 // See definition of [GblFastbootState] for docs on lifetimes and generics parameters.
-impl<'a: 'c, 'b: 'c, 'c, 'd, B, P2, T, P, C, F> GblFastbootState<'a, 'b, 'c, 'd, B, P2, T, P, C, F>
+impl<'a: 'c, 'b: 'c, 'c, 'd, 'f: 'c, B, P2, T, P, C, F>
+    GblFastbootState<'a, 'b, 'c, 'd, 'f, B, P2, T, P, C, F>
 where
     B: BlockIo,
     P2: BufferPool,

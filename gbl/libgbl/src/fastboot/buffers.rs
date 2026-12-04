@@ -25,6 +25,7 @@ use libgblutils::{
 };
 use libutils::constants::{KiB, MiB};
 
+// LINT.IfChange
 /// Maximum number of bytes of a buffer that a fill task fills with its pattern and then writes
 /// repeatedly. Filling a whole download buffer (hundreds of MiB) would cost tens of milliseconds
 /// of CPU time per `stream-fill`, while an 8 MiB chunk initializes in well under a millisecond and
@@ -49,6 +50,7 @@ const DOWNLOAD_CHUNK_ALIGN: usize = KiB!(4);
 /// `MIN_SPLIT_DOWNLOAD_SIZE` (`8 MiB`) each.
 const MIN_CARVED_FILL_DOWNLOAD_SIZE: usize =
     MAX_FILL_CHUNK_SIZE + DOWNLOAD_BUFFER_COUNT * MIN_SPLIT_DOWNLOAD_SIZE;
+// LINT.ThenChange(/gbl/docs/gbl_buffer_usage.md)
 
 /// Inline fixed-capacity download buffer array for [`FastbootDownloadBuffers`].
 ///
@@ -89,7 +91,6 @@ impl<'b> FillBuffer<'b> {
         Some(Self(Shared::from(Some(buf))))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_acquire(&self) -> Option<FillGuard<'_, 'b>> {
         let buf = self.0.borrow_mut().take()?;
         Some(FillGuard { fill: self, buf })
@@ -97,7 +98,6 @@ impl<'b> FillBuffer<'b> {
 }
 
 /// RAII guard returning a borrowed fill slice to [`FillBuffer`] on drop.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct FillGuard<'a, 'b> {
     fill: &'a FillBuffer<'b>,
     buf: &'b mut [u8],
@@ -118,9 +118,7 @@ impl Drop for FillGuard<'_, '_> {
 /// Pre-partitioned fastboot download pool and optional dedicated `stream-fill` buffer carved from
 /// a single bulk download allocation.
 pub struct FastbootDownloadBuffers<'b> {
-    #[cfg_attr(not(test), allow(dead_code))]
     pool: Shared<DownloadPool<'b>>,
-    #[cfg_attr(not(test), allow(dead_code))]
     fill: Option<FillBuffer<'b>>,
 }
 
@@ -132,12 +130,10 @@ impl<'b> FastbootDownloadBuffers<'b> {
         Self { pool: Shared::from(DownloadPool(bufs)), fill }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pool(&self) -> &Shared<DownloadPool<'b>> {
         &self.pool
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn fill(&self) -> Option<&FillBuffer<'b>> {
         self.fill.as_ref()
     }
@@ -145,7 +141,6 @@ impl<'b> FastbootDownloadBuffers<'b> {
 
 /// Backing storage acquired for a `stream-fill` task: either the dedicated carved [`FillBuffer`]
 /// or a fallback buffer borrowed from the download [`BufferPool`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum FillBacking<'a, 'b, P: BufferPool> {
     Dedicated(FillGuard<'a, 'b>),
     Pooled(ScopedBuffer<'a, P>),
@@ -162,7 +157,6 @@ impl<P: BufferPool> AsMut<[u8]> for FillBacking<'_, '_, P> {
 
 /// Acquires scratch storage for a `stream-fill` task, preferring `fill` when available and
 /// falling back to `pool` if `fill` is absent or already borrowed.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn acquire_fill_backing<'a, 'b, P: BufferPool>(
     fill: Option<&'a FillBuffer<'b>>,
     pool: &'a Shared<P>,

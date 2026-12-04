@@ -70,6 +70,18 @@ GBL queries the buffer by calling
 `BootBufferType` set to `FASTBOOT_DOWNLOAD`. If the buffer is not provided, GBL
 allocates a default 512MB memory via EFI allocation.
 
+GBL partitions this bulk allocation by size (discarding any unaligned `< 4KB`
+leading prefix before splitting so every carved buffer starts on a 4KB boundary
+for block I/O alignment; allocations whose aligned tail is `< 8MB` remain
+intact):
+
+* `< 8MB` (aligned tail): used as a single unsplit download buffer.
+* `8MB` to `< 24MB`: split into two equal 4KB-aligned download buffers so
+  downloading and flashing can overlap.
+* `>= 24MB`: an 8MB 4KB-aligned buffer is carved from the front for
+  `stream-fill` tasks, and the remainder is split into two equal 4KB-aligned
+  download buffers (each at least 8MB; 252MB each with the 512MB default).
+
 ## Partition Read Buffers
 
 By default, GBL allocates memory for reading disk partitions when assembling
