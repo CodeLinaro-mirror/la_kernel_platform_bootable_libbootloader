@@ -191,7 +191,9 @@ of the data that was received.
 
 #### Buffer
 
-A pointer to the data buffer to receive data.
+A pointer to the data buffer to receive data. The caller must initialize at
+least `*BufferSize` bytes of `Buffer` (for example, zero-initialized) before
+calling `Receive()`.
 
 #### Mode
 
