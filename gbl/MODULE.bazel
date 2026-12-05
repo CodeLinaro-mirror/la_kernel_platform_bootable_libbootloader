@@ -223,6 +223,11 @@ gbl_rust_crate_repository(
 gbl_rust_crate_repository(
     name = "crc32fast",
     path = "external/rust/android-crates-io/crates/crc32fast",
+    # Fastboot/GPT CRC32 hashing: keep hot loops optimized and inline slice lookups.
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
     deps = ["@cfg_if"],
 )
 
