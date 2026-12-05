@@ -111,7 +111,7 @@ fn listen_to_unified(err: ListenError) -> Error {
     }
 }
 
-/// Brings the simple network protocol to the initialized state and resets it.
+/// Brings the simple network protocol to the initialized state.
 ///
 /// Makes only the calls that are valid in the current state, as EDK2's SnpDxe rejects the others:
 /// e.g. it fails `Shutdown()` with `EFI_DEVICE_ERROR` in the started state, which is where
@@ -128,6 +128,10 @@ fn reset_simple_network<'a>(snp: &Protocol<'a, SimpleNetworkProtocol>) -> Result
     // Request extra driver RX buffer space when supported so bursts arriving during synchronous
     // storage writes do not overflow small default UNDI RX rings; fall back to `(0, 0)` if the
     // driver rejects the extra buffer allocation and leaves the interface in `STARTED`.
+    //
+    // Per UEFI Spec §24.1.4, `Initialize()` already resets the adapter and transitions `STARTED ->
+    // INITIALIZED`. Do not follow `Initialize()` with `Reset(true)`, which triggers a redundant
+    // multi-second PHY renegotiation on x86 UNDI drivers and reverts `extra_rx` on U-Boot.
     if let Err(e) = snp.initialize(SNP_EXTRA_RX_BUFFER_SIZE, 0) {
         if snp.mode()?.state == EFI_SIMPLE_NETWORK_STATE_STARTED {
             snp.initialize(0, 0)?;
@@ -135,13 +139,7 @@ fn reset_simple_network<'a>(snp: &Protocol<'a, SimpleNetworkProtocol>) -> Result
             return Err(e);
         }
     }
-    // `Initialize()` already resets the adapter; keep `Reset(true)` for drivers that implement it
-    // (EDK2's SnpDxe rejects `Reset(false)` with `EFI_INVALID_PARAMETER`), while tolerating
-    // `EFI_UNSUPPORTED` from drivers such as OVMF's VirtioNetDxe that omit `Reset()`.
-    match snp.reset(true) {
-        Ok(()) | Err(Error::Unsupported) => Ok(()),
-        Err(e) => Err(e),
-    }
+    Ok(())
 }
 
 /// Holds an open `SimpleNetworkProtocol`, either exclusively (closing on drop) or shared when
@@ -980,7 +978,7 @@ mod test {
         let mut snp = SimpleNetworkProtocol::default();
         snp.expect_start().returning(|| Ok(()));
         snp.expect_initialize().returning(|_, _| Ok(()));
-        snp.expect_reset().returning(|_| Ok(()));
+        snp.expect_reset().times(0);
         snp.expect_get_status_raw().returning(|int_sts, tx_buf| {
             assert!(!int_sts.is_null());
             assert!(!tx_buf.is_null());
@@ -1277,7 +1275,7 @@ mod test {
     struct FakeSnp {
         state: AtomicU32,
         invalid_calls: AtomicU32,
-        resets: AtomicU32,
+        inits: AtomicU32,
     }
 
     impl FakeSnp {
@@ -1296,9 +1294,9 @@ mod test {
             self.invalid_calls.load(Ordering::Relaxed)
         }
 
-        /// Returns the number of successful `Reset()` calls.
-        fn resets(&self) -> u32 {
-            self.resets.load(Ordering::Relaxed)
+        /// Returns the number of successful `Initialize()` calls.
+        fn inits(&self) -> u32 {
+            self.inits.load(Ordering::Relaxed)
         }
 
         /// Handles a call that is only valid in state `from` by moving to state `to`.
@@ -1325,15 +1323,14 @@ mod test {
             let fake = self.clone();
             snp.expect_stop().returning(move || fake.transition(STARTED, STOPPED));
             let fake = self.clone();
-            snp.expect_initialize().returning(move |_, _| fake.transition(STARTED, INITIALIZED));
-            let fake = self.clone();
-            snp.expect_shutdown().returning(move || fake.transition(INITIALIZED, STARTED));
-            let fake = self.clone();
-            snp.expect_reset().returning(move |_| {
-                fake.transition(INITIALIZED, INITIALIZED)?;
-                fake.resets.fetch_add(1, Ordering::Relaxed);
+            snp.expect_initialize().returning(move |_, _| {
+                fake.transition(STARTED, INITIALIZED)?;
+                fake.inits.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             });
+            let fake = self.clone();
+            snp.expect_shutdown().returning(move || fake.transition(INITIALIZED, STARTED));
+            snp.expect_reset().times(0);
             let fake = self.clone();
             snp.expect_mode().returning(move || {
                 Ok(EfiSimpleNetworkMode { state: fake.state(), ..Default::default() })
@@ -1342,13 +1339,13 @@ mod test {
         }
     }
 
-    /// Checks that `reset_simple_network()` initializes and resets a device in `state` without
-    /// making any call that is invalid in the device's current state.
+    /// Checks that `reset_simple_network()` initializes a device in `state` without redundant
+    /// `Reset()` calls or any call that is invalid in the device's current state.
     fn check_reset_simple_network(state: EfiSimpleNetworkState) {
         let fake = FakeSnp::new(state);
         assert_eq!(reset_simple_network(&fake.snp()), Ok(()));
         assert_eq!(fake.state(), INITIALIZED);
-        assert_eq!(fake.resets(), 1);
+        assert_eq!(fake.inits(), 1);
         assert_eq!(fake.invalid_calls(), 0);
     }
 
@@ -1409,18 +1406,15 @@ mod test {
             let fake_fallback = fake.clone();
             snp.expect_initialize().times(1).returning(move |extra_rx, extra_tx| {
                 assert_eq!((extra_rx, extra_tx), (0, 0));
-                fake_fallback.transition(STARTED, INITIALIZED)
-            });
-            let fake_reset = fake.clone();
-            snp.expect_reset().times(1).returning(move |_| {
-                fake_reset.transition(INITIALIZED, INITIALIZED)?;
-                fake_reset.resets.fetch_add(1, Ordering::Relaxed);
+                fake_fallback.transition(STARTED, INITIALIZED)?;
+                fake_fallback.inits.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             });
+            snp.expect_reset().times(0);
 
             assert_eq!(reset_simple_network(&snp), Ok(()));
             assert_eq!(fake.state(), INITIALIZED);
-            assert_eq!(fake.resets(), 1);
+            assert_eq!(fake.inits(), 1);
             assert_eq!(fake.invalid_calls(), 0);
         }
     }
@@ -1442,34 +1436,6 @@ mod test {
 
         assert_eq!(reset_simple_network(&snp), Err(Error::DeviceError));
         assert_eq!(fake.state(), STOPPED);
-    }
-
-    #[test]
-    fn test_reset_simple_network_tolerates_unsupported_reset_only() {
-        for (reset_err, expected) in
-            [(Error::Unsupported, Ok(())), (Error::DeviceError, Err(Error::DeviceError))]
-        {
-            let fake = FakeSnp::new(STARTED);
-            let mut snp = SimpleNetworkProtocol::default();
-            let fake_mode = fake.clone();
-            snp.expect_mode().returning(move || {
-                Ok(EfiSimpleNetworkMode { state: fake_mode.state(), ..Default::default() })
-            });
-            let fake_init = fake.clone();
-            snp.expect_initialize()
-                .times(1)
-                .returning(move |_, _| fake_init.transition(STARTED, INITIALIZED));
-            let fake_reset = fake.clone();
-            snp.expect_reset().times(1).returning(move |extended_verification| {
-                assert!(extended_verification);
-                fake_reset.transition(INITIALIZED, INITIALIZED)?;
-                Err(reset_err)
-            });
-
-            assert_eq!(reset_simple_network(&snp), expected);
-            assert_eq!(fake.state(), INITIALIZED);
-            assert_eq!(fake.invalid_calls(), 0);
-        }
     }
 
     #[test]
@@ -1720,7 +1686,7 @@ mod test {
         // `[0xaa; 4]` using `buf0`.
         dev.transmit(Instant::ZERO).unwrap().consume(4, |b| b.copy_from_slice(&[0xaa; 4]));
         drop(timeout_ctx);
-        assert_eq!(fake.resets(), 1);
+        assert_eq!(fake.inits(), 1);
         assert_eq!(fake.invalid_calls(), 0);
         assert_eq!(transmitted.lock().unwrap()[2], buf0);
         assert!(
@@ -1915,7 +1881,7 @@ mod test {
         drop(timeout_ctx);
         assert_eq!(ret, 42);
         assert_eq!(attempts.load(Ordering::Relaxed), 3);
-        assert_eq!(fake.resets(), 0);
+        assert_eq!(fake.inits(), 0);
         assert!(transmitted.lock().unwrap().is_empty(), "timed-out frame must not record transmit");
 
         // Once the NIC TX ring drains, the single slot is still idle and immediately reusable.
