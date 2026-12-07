@@ -37,6 +37,7 @@ test_suite(
     name = "tests",
     tests = [
         ":extra_targets_build_test",
+        "@gbl//:bazel_test",
         "@gbl//:readme_test",
         "@gbl//efi:test",
         "@gbl//efi:test_dev",

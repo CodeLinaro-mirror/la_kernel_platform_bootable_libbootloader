@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import argparse
+from collections.abc import Mapping
 import os
 import pathlib
 import sys
@@ -20,6 +21,14 @@ from datetime import date
 from typing import Tuple, Optional
 
 _BAZEL_REL_PATH = "prebuilts/kernel-build-tools/bazel/linux-x86_64/bazel"
+
+# Environment variables that Bazel's native client unconditionally ignores while
+# emitting a warning on every invocation.
+_IGNORED_BAZEL_ENV_VARS = (
+    "_JAVA_OPTIONS",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+)
 
 
 def _partition(
@@ -39,7 +48,12 @@ def _partition(
 
 class BazelWrapper(object):
 
-  def __init__(self, workspace_dir: pathlib.Path, bazel_args: list[str]):
+  def __init__(
+      self,
+      workspace_dir: pathlib.Path,
+      bazel_args: list[str],
+      env: Optional[Mapping[str, str]] = None,
+  ):
     """Splits arguments to the bazel binary based on the functionality.
 
     bazel [startup_options] command         [command_args] --               [target_patterns]
@@ -54,6 +68,7 @@ class BazelWrapper(object):
     """
 
     self.workspace_dir = workspace_dir
+    self._env = env
 
     self.bazel_path = self.workspace_dir / _BAZEL_REL_PATH
 
@@ -181,9 +196,11 @@ class BazelWrapper(object):
 
     return final_args
 
-  def _build_environ(self):
-    """Adds extra environment variables."""
-    env = os.environ.copy()
+  def _build_environ(self) -> dict[str, str]:
+    """Builds environment variables for the Bazel subprocess."""
+    env = dict(os.environ if self._env is None else self._env)
+    for var in _IGNORED_BAZEL_ENV_VARS:
+      env.pop(var, None)
     return env
 
   def run(self) -> int:
