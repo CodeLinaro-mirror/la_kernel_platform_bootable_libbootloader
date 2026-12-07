@@ -1482,10 +1482,16 @@ mod test {
         assert_eq!(dev.capabilities().max_transmission_unit, ETHERNET_MAX_FRAME_SIZE);
     }
 
-    static FAKE_CLOCK_US: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static FAKE_CLOCK_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn set_fake_clock_us(us: u64) {
+        FAKE_CLOCK_US.with(|clock| clock.set(us));
+    }
 
     fn fake_clock() -> Result<Duration> {
-        Ok(Duration::from_micros(FAKE_CLOCK_US.load(Ordering::Relaxed)))
+        Ok(Duration::from_micros(FAKE_CLOCK_US.with(std::cell::Cell::get)))
     }
 
     fn make_test_network<'a, 'b, 'c>(
@@ -1519,7 +1525,7 @@ mod test {
         let timestamp = AtomicU64::new(0);
         let mut net = make_test_network(installed.entry(), fake.snp(), &timestamp);
 
-        FAKE_CLOCK_US.store(1_000, Ordering::Relaxed);
+        set_fake_clock_us(1_000);
         let mut socket = net.create_socket_with_clock(fake_clock).unwrap();
         assert!(socket._time_update_event.is_none());
         assert_eq!(socket.clock_epoch, Some(Duration::from_micros(1_000)));
@@ -1527,7 +1533,7 @@ mod test {
 
         // Sub-millisecond clock advancement is preserved in `instant()`, while `timestamp()`
         // reports elapsed whole milliseconds.
-        FAKE_CLOCK_US.store(2_350, Ordering::Relaxed);
+        set_fake_clock_us(2_350);
         assert_eq!(socket.instant(), Instant::from_micros(1_350));
         assert_eq!(socket.timestamp(0), Duration::from_millis(1));
 
@@ -1550,7 +1556,7 @@ mod test {
 
         let timestamp = AtomicU64::new(0);
         let mut net = make_test_network(installed.entry(), snp, &timestamp);
-        FAKE_CLOCK_US.store(10_000, Ordering::Relaxed);
+        set_fake_clock_us(10_000);
         let mut socket = net.create_socket_with_clock(fake_clock).unwrap();
 
         // Empty output buffer returns `Ok(0)` immediately without polling.
@@ -1559,7 +1565,7 @@ mod test {
 
         // Within `BULK_RECEIVE_POLL_INTERVAL` (50 us < 100 us), `receive()` skips polling the NIC.
         socket.last_data_poll = Some(Duration::from_micros(100));
-        FAKE_CLOCK_US.store(10_150, Ordering::Relaxed);
+        set_fake_clock_us(10_150);
         let mut buf = [0u8; 16];
         assert_eq!(
             gbl_async::block_on(socket.receive(&mut buf, Duration::from_secs(1))),
@@ -1568,7 +1574,7 @@ mod test {
         assert_eq!(rx_polls.load(Ordering::Relaxed), 0);
 
         // Once `BULK_RECEIVE_POLL_INTERVAL` (100 us) has elapsed, `receive()` polls the NIC.
-        FAKE_CLOCK_US.store(10_200, Ordering::Relaxed);
+        set_fake_clock_us(10_200);
         assert_eq!(
             gbl_async::block_on(socket.receive(&mut buf, Duration::from_secs(1))),
             Err(Error::Disconnected)
