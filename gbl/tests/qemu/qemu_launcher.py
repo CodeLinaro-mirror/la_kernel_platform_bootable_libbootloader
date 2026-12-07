@@ -190,8 +190,10 @@ def launch_qemu(args):
         ]
       else:
         cmd_args += ["-bios", bios]
-      # ESP partition
-      cmd_args += ["-drive", "format=raw,file=fat:rw:esp"]
+      # ESP partition (read-only vvfat + writable snapshot overlay avoids QEMU
+      # vvfat write corruption when OVMF writes \NvVars across reboots once
+      # gbl_launcher grows past ~128 KiB under readonly=on pflash).
+      cmd_args += ["-drive", "format=raw,snapshot=on,file=fat:esp"]
       # Add extra disks
       disks = args.disk or []
       blk_dev = (
