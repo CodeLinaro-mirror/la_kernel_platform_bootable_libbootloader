@@ -34,6 +34,7 @@ rust_library(
 
 rust_test(
     name = "libfit_test",
+    size = "small",
     compile_data = [
         "@gbl//libfit/test/data:all",
     ],

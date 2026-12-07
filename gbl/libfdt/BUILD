@@ -126,6 +126,7 @@ rust_library(
 
 rust_test(
     name = "libfdt_test",
+    size = "small",
     compile_data = [
         "@gbl//libfdt/test/data:all",
     ],

@@ -120,6 +120,7 @@ rust_library(
 
 rust_test(
     name = "libefi_types_test",
+    size = "small",
     crate = ":libefi_types",
     crate_features = ["mocks"],
     deps = [
@@ -130,6 +131,7 @@ rust_test(
 
 rust_doc_test(
     name = "libefi_types_doc_test",
+    size = "small",
     crate = ":libefi_types",
 )
 
@@ -138,6 +140,7 @@ rust_doc_test(
 # Refer to top-level README.md "Licesing" section.
 spdx_license_test(
     name = "gbl_protocols_license_test",
+    size = "small",
     srcs = glob(["include/**/*.h"]),
     expected_spdx_identifier = "Apache-2.0 OR BSD-2-Clause-Patent",
 )

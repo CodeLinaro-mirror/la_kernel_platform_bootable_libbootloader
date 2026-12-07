@@ -28,6 +28,7 @@ py_binary(
 
 py_test(
     name = "gblsigntool_test",
+    size = "small",
     srcs = ["gblsigntool_test.py"],
     data = [
         ":gblsigntool",

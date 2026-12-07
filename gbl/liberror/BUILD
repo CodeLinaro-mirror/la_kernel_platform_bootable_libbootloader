@@ -37,6 +37,7 @@ rust_library(
 
 rust_test(
     name = "liberror_test",
+    size = "small",
     crate = ":liberror",
     visibility = ["//visibility:public"],
 )

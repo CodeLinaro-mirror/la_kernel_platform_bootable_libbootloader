@@ -43,6 +43,7 @@ py_test(
 
 readme_test(
     name = "readme_test",
+    size = "small",
     readme = "docs/efi_integration.md",
     # `readme_test` only inspects source files (`CrateInfo.srcs`) and does not
     # transition its UEFI `deps` (such as `@gbl//efi:app`) to their target

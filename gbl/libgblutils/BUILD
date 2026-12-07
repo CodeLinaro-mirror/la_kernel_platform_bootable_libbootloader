@@ -56,6 +56,7 @@ rust_library(
 
 rust_test(
     name = "test",
+    size = "small",
     crate = ":libgblutils",
     visibility = ["//visibility:public"],
     deps = [
@@ -65,6 +66,7 @@ rust_test(
 
 rust_test(
     name = "testutils_test",
+    size = "small",
     crate = ":libtestutils",
     visibility = ["//visibility:public"],
 )

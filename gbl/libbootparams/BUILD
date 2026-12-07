@@ -32,5 +32,6 @@ rust_library(
 
 rust_test(
     name = "test",
+    size = "small",
     crate = ":libbootparams",
 )

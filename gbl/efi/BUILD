@@ -80,6 +80,7 @@ rust_library(
 
 rust_test(
     name = "test",
+    size = "small",
     compile_data = [
         "@gbl//libfdt/test/data:all",
     ],
@@ -100,6 +101,7 @@ rust_test(
 
 dev_test(
     name = "test_dev",
+    size = "small",
     target = ":test",
 )
 

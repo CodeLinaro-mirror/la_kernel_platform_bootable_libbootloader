@@ -94,6 +94,7 @@ rust_library(
 
 rust_test(
     name = "libgbl_test",
+    size = "small",
     compile_data = [
         "@gbl//libstorage/test:test_data",
         "@gbl//libdttable/test/data:all",
@@ -118,5 +119,6 @@ rust_test(
 
 dev_test(
     name = "libgbl_test_dev",
+    size = "small",
     target = ":libgbl_test",
 )

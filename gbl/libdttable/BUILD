@@ -76,6 +76,7 @@ rust_library(
 
 rust_test(
     name = "libdttable_test",
+    size = "small",
     compile_data = [
         "@gbl//libdttable/test/data:all",
     ],

@@ -36,6 +36,7 @@ rust_library(
 
 rust_test(
     name = "sysdeps_test",
+    size = "small",
     crate = ":sysdeps",
     deps = [
         "@boringssl//:crypto_baremetal",
@@ -53,6 +54,7 @@ rust_library(
 
 rust_test(
     name = "crypto_test",
+    size = "small",
     srcs = ["crypto_test.rs"],
     deps = [
         ":bssl-sys",

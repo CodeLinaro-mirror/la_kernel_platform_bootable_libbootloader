@@ -31,6 +31,7 @@ rust_library(
 
 rust_test(
     name = "libfastboot_test",
+    size = "small",
     crate = ":libfastboot",
     deps = [
         "@gbl//libasync",

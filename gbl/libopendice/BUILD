@@ -46,6 +46,7 @@ rust_library(
 
 rust_test(
     name = "libopendice_test",
+    size = "small",
     crate = ":libopendice",
 )
 

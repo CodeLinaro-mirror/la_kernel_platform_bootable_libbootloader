@@ -29,5 +29,6 @@ rust_library(
 
 rust_test(
     name = "libasync_test",
+    size = "small",
     crate = ":libasync",
 )
