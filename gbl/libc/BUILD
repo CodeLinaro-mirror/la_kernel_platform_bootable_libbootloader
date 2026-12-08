@@ -42,6 +42,7 @@ rust_library(
 
 rust_test(
     name = "libc_test",
+    size = "small",
     crate = ":libc",
     deps = [":libc_deps_posix"],
 )
@@ -93,6 +94,7 @@ cc_library(
 
 cc_test(
     name = "libc_c_test",
+    size = "small",
     srcs = ["src/format_test.cpp"],
     target_compatible_with = [
         "@platforms//os:linux",

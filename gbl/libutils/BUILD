@@ -29,11 +29,13 @@ rust_library(
 
 rust_test(
     name = "test",
+    size = "small",
     crate = ":libutils",
     visibility = ["//visibility:public"],
 )
 
 rust_doc_test(
     name = "libutils_doc_test",
+    size = "small",
     crate = ":libutils",
 )

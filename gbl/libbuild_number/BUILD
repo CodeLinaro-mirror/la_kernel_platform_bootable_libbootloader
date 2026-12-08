@@ -38,6 +38,7 @@ rust_library(
 
 rust_test(
     name = "libbuild_number_test",
+    size = "small",
     crate = ":libbuild_number",
     visibility = ["//visibility:public"],
 )

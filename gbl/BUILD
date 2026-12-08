@@ -13,6 +13,7 @@
 # limitations under the License.
 
 load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "strip_prefix")
+load("@rules_python//python:defs.bzl", "py_test")
 load(":readme.bzl", "readme_test")
 
 package(
@@ -30,8 +31,19 @@ pkg_files(
 )
 # LINT.ThenChange(/gbl/efi/resources/README.md)
 
+py_test(
+    name = "bazel_test",
+    size = "small",
+    srcs = [
+        "bazel.py",
+        "bazel_test.py",
+    ],
+    main = "bazel_test.py",
+)
+
 readme_test(
     name = "readme_test",
+    size = "small",
     readme = "docs/efi_integration.md",
     # `readme_test` only inspects source files (`CrateInfo.srcs`) and does not
     # transition its UEFI `deps` (such as `@gbl//efi:app`) to their target

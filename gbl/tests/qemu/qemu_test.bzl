@@ -137,6 +137,9 @@ def qemu_test(
 
     py_test(
         name = name,
+        # Keep the default `size = "medium"` for QEMU's 256 MiB RAM footprint
+        # while setting Bazel's test timeout to "short" (60s).
+        timeout = "short",
         srcs = ["@gbl//tests/qemu:qemu_launcher.py"],
         main = "@gbl//tests/qemu:qemu_launcher.py",
         args = select({

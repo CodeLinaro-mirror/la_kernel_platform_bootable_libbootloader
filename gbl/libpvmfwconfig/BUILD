@@ -34,5 +34,6 @@ rust_library(
 
 rust_test(
     name = "libpvmfwconfig_test",
+    size = "small",
     crate = ":libpvmfwconfig",
 )

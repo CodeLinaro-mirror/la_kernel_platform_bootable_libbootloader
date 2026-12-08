@@ -107,5 +107,6 @@ rust_library(
 
 rust_test(
     name = "libbootimg_test",
+    size = "small",
     crate = ":libbootimg",
 )

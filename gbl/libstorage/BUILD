@@ -45,6 +45,7 @@ rust_library(
 
 rust_test(
     name = "libstorage_test",
+    size = "small",
     compile_data = ["@gbl//libstorage/test:test_data"],
     crate = ":libstorage",
     deps = [
@@ -55,6 +56,7 @@ rust_test(
 
 rust_doc_test(
     name = "libstorage_doc_test",
+    size = "small",
     crate = ":libstorage",
 )
 

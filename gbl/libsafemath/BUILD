@@ -30,6 +30,7 @@ rust_library(
 
 rust_test(
     name = "libsafemath_test",
+    size = "small",
     crate = ":libsafemath",
     visibility = ["//visibility:public"],
 )

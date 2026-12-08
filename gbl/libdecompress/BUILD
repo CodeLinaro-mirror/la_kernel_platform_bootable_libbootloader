@@ -39,6 +39,7 @@ rust_library(
 
 rust_test(
     name = "libdecompress_test",
+    size = "small",
     compile_data = [
         "@gbl//libgbl/testdata",
     ],

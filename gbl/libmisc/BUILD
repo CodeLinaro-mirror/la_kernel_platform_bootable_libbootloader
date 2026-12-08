@@ -34,5 +34,6 @@ rust_library(
 
 rust_test(
     name = "libmisc_test",
+    size = "small",
     crate = ":libmisc",
 )

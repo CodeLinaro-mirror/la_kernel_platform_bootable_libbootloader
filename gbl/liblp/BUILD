@@ -87,6 +87,7 @@ rust_library(
 
 rust_test(
     name = "liblp_test",
+    size = "small",
     srcs = ["src/liblp_test.rs"],
     data = ["@gbl//liblp/testdata"],
     deps = [

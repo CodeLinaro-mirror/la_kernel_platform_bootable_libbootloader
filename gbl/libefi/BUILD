@@ -63,6 +63,7 @@ rust_library(
 
 rust_test(
     name = "libefi_rng_test",
+    size = "small",
     crate = ":libefi_rng",
     deps = [
         "@gbl//libefi_types",
@@ -97,6 +98,7 @@ rust_static_library(
 
 cc_test(
     name = "efi_avb_test",
+    size = "small",
     srcs = ["src/efi_avb_test.cpp"],
     defines = [
         "AVB_COMPILATION",
@@ -121,6 +123,7 @@ cc_test(
 
 rust_test(
     name = "libefi_test",
+    size = "small",
     crate = ":libefi",
     deps = [
         "@avb//:libavb_c_sha_staticlib",
@@ -130,6 +133,7 @@ rust_test(
 
 dev_test(
     name = "libefi_test_dev",
+    size = "small",
     target = "libefi_test",
 )
 
@@ -152,5 +156,6 @@ rust_library(
 
 rust_test(
     name = "mocks_test",
+    size = "small",
     crate = ":mocks",
 )

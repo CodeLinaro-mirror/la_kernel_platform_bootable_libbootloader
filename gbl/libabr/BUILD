@@ -28,6 +28,7 @@ rust_library(
 
 rust_test(
     name = "libabr_test",
+    size = "small",
     crate = ":libabr",
     visibility = ["//visibility:public"],
 )
@@ -52,6 +53,7 @@ rust_static_library(
 
 rust_test(
     name = "libabr_c_test",
+    size = "small",
     crate = ":libabr_c",
 )
 

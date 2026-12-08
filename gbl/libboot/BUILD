@@ -96,6 +96,7 @@ rust_library(
 
 rust_test(
     name = "libboot_test",
+    size = "small",
     compile_data = [
         "@gbl//libboot/test/data:all",
     ],
