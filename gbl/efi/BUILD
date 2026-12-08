@@ -363,10 +363,6 @@ filegroup(
 )
 
 # Collects all licenses used by the GBL EFI application & its dependencies.
-#
-# This currently grabs all licenses used, but we could split into smaller
-# scopes if we want to provide separate licenses only for particular targets
-# (e.g. ARM prod build).
 merged_license(
     name = "all_platforms_merged_license",
     out = "LICENSE",
@@ -381,6 +377,22 @@ filegroup(
     ],
 )
 
+# Collects only licenses used by shipping prod GBL EFI binaries per architecture
+# (excluding dev-only dependencies such as libzbi and smoltcp, and avoiding
+# cross-architecture notices such as ARM Trusted Firmware on x86_64 or musl on
+# aarch64).
+merged_license(
+    name = "aarch64_prod_merged_license",
+    out = "LICENSE_aarch64_prod",
+    deps = [":aarch64_prod"],
+)
+
+merged_license(
+    name = "x86_64_prod_merged_license",
+    out = "LICENSE_x86_64_prod",
+    deps = [":x86_64_prod"],
+)
+
 pkg_zip(
     name = "gbl_efi_prod_zip",
     srcs = [":all_platforms_prod"],
@@ -391,9 +403,11 @@ pkg_zip(
 pkg_files(
     name = "gbl_efi_dist_files",
     srcs = [
+        ":aarch64_prod_merged_license",
         ":all_platforms",
         ":all_platforms_merged_license",
         ":gbl_efi_prod_zip",
+        ":x86_64_prod_merged_license",
     ],
     strip_prefix = strip_prefix.files_only(),
     visibility = ["//visibility:private"],
