@@ -104,25 +104,30 @@ impl<R: GblEfiFastbootTransport> Provider<'_, GblEfiFastbootTransportProtocol, R
     ///
     /// # Safety
     ///
-    /// * Caller must guarantee that `interface` is a valid pointer to a
-    ///   `GblEfiFastbootTransportProtocol` struct inside a `Self` struct.
-    /// * Caller must guarantee that `buffer_size` points to a valid usize parameter.
-    /// * Caller must guarantee that `buffer` points to a buffer of at least `buffer_size` bytes.
+    /// The caller must ensure:
+    /// * `interface` is a pointer from [`Self::to_ptr`] for a live, pinned `Self` that outlives
+    ///   the call, invoked within the protocol's TPL/concurrency rules.
+    /// * If `buffer_size` is non-null, it is aligned and exclusively valid for reads and writes of
+    ///   an initialized `usize` for the call, disjoint from `interface` and `buffer`.
+    /// * If `buffer_size` is valid with `*buffer_size > 0` and `buffer` is non-null, `buffer` is
+    ///   exclusively valid for reads and writes of `*buffer_size` initialized bytes for the call,
+    ///   disjoint from `interface` and `buffer_size`.
     unsafe extern "efiapi" fn receive(
         interface: *mut GblEfiFastbootTransportProtocol,
         buffer_size: *mut usize,
         buffer: *mut c_void,
         mode: GblEfiFastbootRxMode,
     ) -> EfiStatus {
-        // SAFETY: By safety contract, `interface` is a valid pointer to a
-        // `GblEfiFastbootTransportProtocol` struct inside a `Self` struct. Since it comes as the
-        // first field, `interface` is also a valid pointer to the `Self` struct.
+        // SAFETY: By `# Safety`, `interface` is a valid `Self::to_ptr` pointer for this call and
+        // obeys the protocol's TPL/concurrency rules.
         let rust_impl = unsafe { Self::to_rust(interface) };
         (|| {
-            // SAFETY: By safety contract, `buffer_size` points to a valid `usize`, and `buffer` is
-            // valid for reads and writes of `*buffer_size` bytes that nothing else accesses for the
-            // duration of this call. Neither reference outlives the call. Casting `buffer` rather
-            // than going through `&mut c_void` keeps provenance over the whole buffer.
+            // SAFETY: `buffer_size.as_mut()` checks non-null and `slice_from_raw_parts_mut` ignores
+            // `buffer` when `*buffer_size == 0` and checks non-null otherwise (`u8` align is 1). By
+            // `# Safety`, `buffer_size` is aligned and both are exclusively valid for reads and
+            // writes of initialized values for this call, mutually disjoint and disjoint from
+            // `interface`. Casting `buffer` directly rather than going through `&mut c_void` keeps
+            // whole-buffer provenance.
             let (buffer, buffer_size) = unsafe {
                 let buffer_size = buffer_size.as_mut().ok_or(EfiError::InvalidParameter)?;
                 (slice_from_raw_parts_mut(buffer.cast::<u8>(), *buffer_size)?, buffer_size)
@@ -142,24 +147,29 @@ impl<R: GblEfiFastbootTransport> Provider<'_, GblEfiFastbootTransportProtocol, R
     ///
     /// # Safety
     ///
-    /// * Caller must guarantee that `interface` is a valid pointer to a
-    ///   `GblEfiFastbootTransportProtocol` struct inside a `Self` struct.
-    /// * Caller must guarantee that `buffer_size` points to a valid usize parameter.
-    /// * Caller must guarantee that `buffer` points to a buffer of at least `buffer_size` bytes.
+    /// The caller must ensure:
+    /// * `interface` is a pointer from [`Self::to_ptr`] for a live, pinned `Self` that outlives
+    ///   the call, invoked within the protocol's TPL/concurrency rules.
+    /// * If `buffer_size` is non-null, it is aligned and exclusively valid for reads and writes of
+    ///   an initialized `usize` for the call, disjoint from `interface` and `buffer`.
+    /// * If `buffer_size` is valid with `*buffer_size > 0` and `buffer` is non-null, `buffer` is
+    ///   valid for reads of `*buffer_size` initialized bytes for the call, disjoint from
+    ///   `buffer_size`.
     unsafe extern "efiapi" fn send(
         interface: *mut GblEfiFastbootTransportProtocol,
         buffer_size: *mut usize,
         buffer: *const c_void,
     ) -> EfiStatus {
-        // SAFETY: By safety contract, `interface` is a valid pointer to a
-        // `GblEfiFastbootTransportProtocol` struct inside a `Self` struct. Since it comes as the
-        // first field, `interface` is also a valid pointer to the `Self` struct.
+        // SAFETY: By `# Safety`, `interface` is a valid `Self::to_ptr` pointer for this call and
+        // obeys the protocol's TPL/concurrency rules.
         let rust_impl = unsafe { Self::to_rust(interface) };
         (|| {
-            // SAFETY: By safety contract, `buffer_size` points to a valid `usize`, and `buffer` is
-            // valid for reads of `*buffer_size` initialized bytes that are not modified for the
-            // duration of this call. Neither reference outlives the call. Casting `buffer` rather
-            // than going through `&c_void` keeps provenance over the whole buffer.
+            // SAFETY: `buffer_size.as_mut()` checks non-null and `slice_from_raw_parts` ignores
+            // `buffer` when `*buffer_size == 0` and checks non-null otherwise (`u8` align is 1). By
+            // `# Safety`, `buffer_size` is aligned and exclusively valid for reads and writes of an
+            // initialized `usize`, and `buffer` is valid for reads of `*buffer_size` initialized
+            // bytes for this call, disjoint from `buffer_size`. Casting `buffer` directly rather
+            // than going through `&c_void` keeps whole-buffer provenance.
             let (buffer, buffer_size) = unsafe {
                 let buffer_size = buffer_size.as_mut().ok_or(EfiError::InvalidParameter)?;
                 (slice_from_raw_parts(buffer.cast::<u8>(), *buffer_size)?, buffer_size)

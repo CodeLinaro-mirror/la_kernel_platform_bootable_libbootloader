@@ -139,7 +139,8 @@ encoded string describing the value, excluding any null-terminator.
 #### Buffer
 
 A pointer to the data buffer to store the value of the variable as a UTF-8
-encoded string.
+encoded string. The caller must initialize at least `*BufferSize` bytes of
+`Buffer` (for example, zero-initialized) before calling `GetVar()`.
 
 ### Description
 
@@ -299,11 +300,13 @@ actual number of bytes read to `Buffer`.
 
 #### BufferRemains
 
-On output, stores the number of remaining bytes left to read.
+On output, stores the number of remaining bytes left to read. The caller must
+initialize `*BufferRemains` before calling `GetStaged()`.
 
 #### Buffer
 
-Pointer to the output buffer.
+Pointer to the output buffer. The caller must initialize at least `*BufferSize`
+bytes of `Buffer` (for example, zero-initialized) before calling `GetStaged()`.
 
 ### Description
 
@@ -379,7 +382,9 @@ The size of the download data in `DownloadBuffer`.
 
 #### DownloadBuffer
 
-A pointer to the most recent downloaded data.
+A pointer to the most recent downloaded data. The caller must initialize all
+`DownloadBufferSize` bytes of `DownloadBuffer` (including any spare capacity
+beyond `DownloadBufferUsedSize`) before calling `CommandExec()`.
 
 `DownloadBuffer` along with `DownloadBufferSize` and `DownloadBufferUsedSize`
 provide additional context for commands such as `fastboot flash`.
@@ -577,7 +582,9 @@ null-terminator.
 
 #### PartType
 
-A buffer to write the result to. This does not need to be null-terminated.
+A buffer to write the result to. This does not need to be null-terminated. The
+caller must initialize at least `*PartTypeLen` bytes of `PartType` (for example,
+zero-initialized) before calling `GetPartitionType()`.
 
 ### Description
 
