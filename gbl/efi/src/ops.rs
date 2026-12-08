@@ -89,6 +89,7 @@ mod fuchsia {
     pub(super) use zbi::ZbiContainer;
     #[cfg(any(target_arch = "x86_64", test))]
     pub(super) use {
+        crate::smbios::{self, SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID},
         efi_types::EfiGuid,
         zbi::{ZbiFlags, ZbiType},
     };
@@ -99,20 +100,14 @@ mod fuchsia {
     #[cfg(any(target_arch = "x86_64", test))]
     pub(super) const ACPI_TABLE_GUID: EfiGuid =
         EfiGuid::new(0xeb9d2d30, 0x2d88, 0x11d3, [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d]);
-    #[cfg(any(target_arch = "x86_64", test))]
-    pub(super) const SMBIOS3_TABLE_GUID: EfiGuid =
-        EfiGuid::new(0xf2fd1544, 0x9794, 0x4a2c, [0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94]);
-    #[cfg(any(target_arch = "x86_64", test))]
-    pub(super) const SMBIOS_TABLE_GUID: EfiGuid =
-        EfiGuid::new(0xeb9d2d31, 0x2d88, 0x11d3, [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d]);
 }
-#[cfg(feature = "fuchsia")]
-use fuchsia::{Vec, ZbiContainer};
 #[cfg(all(feature = "fuchsia", any(target_arch = "x86_64", test)))]
 use fuchsia::{
-    ZbiFlags, ZbiType, ACPI_TABLE_GUID, EFI_ACPI_20_TABLE_GUID, SMBIOS3_TABLE_GUID,
+    smbios, ZbiFlags, ZbiType, ACPI_TABLE_GUID, EFI_ACPI_20_TABLE_GUID, SMBIOS3_TABLE_GUID,
     SMBIOS_TABLE_GUID,
 };
+#[cfg(feature = "fuchsia")]
+use fuchsia::{Vec, ZbiContainer};
 
 // Ensure the max partition name length in the image loading protocol matches the max image type
 // name length in GBL ops.
@@ -166,6 +161,9 @@ pub struct Ops<'a, 'b> {
     pub disks: &'b [EfiGblDisk<'a>],
     #[cfg(feature = "fuchsia")]
     pub zbi_bootloader_files_buffer: Vec<u8>,
+    // TODO(b/594848058): Remove once serial plumbing moves to HandleLoadedOs().
+    #[cfg(all(feature = "fuchsia", test))]
+    test_serial: Option<smbios::SmbiosSerial>,
     pub os: Option<Os>,
     pub base_sp: usize,
     pause_fastboot: bool,
@@ -186,6 +184,8 @@ impl<'a, 'b> Ops<'a, 'b> {
             disks,
             #[cfg(feature = "fuchsia")]
             zbi_bootloader_files_buffer: Default::default(),
+            #[cfg(all(feature = "fuchsia", test))]
+            test_serial: None,
             os,
             base_sp,
             pause_fastboot: false,
@@ -515,10 +515,13 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
                     let find_table = |primary: &EfiGuid, fallback: &EfiGuid| {
                         config_tables
                             .iter()
-                            .find(|t| t.vendor_guid == *primary)
-                            .or_else(|| config_tables.iter().find(|t| t.vendor_guid == *fallback))
+                            .find(|t| t.vendor_guid == *primary && !t.vendor_table.is_null())
+                            .or_else(|| {
+                                config_tables.iter().find(|t| {
+                                    t.vendor_guid == *fallback && !t.vendor_table.is_null()
+                                })
+                            })
                             .map(|t| t.vendor_table as u64)
-                            .filter(|&addr| addr != 0)
                     };
 
                     if !has_zbi_type(container, ZbiType::AcpiRsdp)
@@ -547,6 +550,44 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
                                 smbios_addr.as_bytes(),
                             )
                             .map_err(|_| "Failed to append SMBIOS ZBI item")?;
+                    }
+
+                    // TODO(b/594848058): Move ZBI_TYPE_SERIAL_NUMBER plumbing into HandleLoadedOs()
+                    // and remove this temporary SMBIOS workaround.
+                    if !has_zbi_type(container, ZbiType::SerialNumber) {
+                        #[cfg(all(not(test), target_arch = "x86_64"))]
+                        let serial = {
+                            // SAFETY: Discharges `extract_serial_from_config_tables` on `x86_64`:
+                            // - Active UEFI table: under `#[cfg(not(test))]`, `EfiEntry`'s private
+                            //   invariant (`unsafe fn efi::initialize`) ensures a valid
+                            //   `EFI_SYSTEM_TABLE` with active boot services (`&'a EfiEntry` proves
+                            //   by-value `efi::exit_boot_services` has not run), and
+                            //   `configuration_table()` returns `ConfigurationTable` (UEFI §4.6).
+                            // - Entry Point & Structure Table: per UEFI §4.6 and DSP0134
+                            //   §5.2.1–§5.2.2, non-null SMBIOS entries point to a single live,
+                            //   initialized `0x18`/`0x1f`-byte Entry Point header, and any valid
+                            //   header's Structure Table is a single live, initialized allocation
+                            //   in `EfiRuntimeServicesData`/`EfiACPIReclaimMemory` (relying on
+                            //   firmware backing the full 3.0 `max_struct_size` upper bound),
+                            //   readable via `with_exposed_provenance` under `x86_64` 1:1 identity
+                            //   mapping (UEFI §2.3.4).
+                            // - Immutability: boot services are single-threaded, SMBIOS tables are
+                            //   static firmware inventory, and this call makes no UEFI calls while
+                            //   slices exist, keeping all regions live and unmutated for this call.
+                            unsafe { smbios::extract_serial_from_config_tables(config_tables) }
+                        };
+                        #[cfg(test)]
+                        let serial = self.test_serial;
+                        if let Some(serial) = serial {
+                            container
+                                .create_entry_with_payload(
+                                    ZbiType::SerialNumber,
+                                    0,
+                                    ZbiFlags::default(),
+                                    serial.as_bytes(),
+                                )
+                                .map_err(|_| "Failed to append SERIAL_NUMBER ZBI item")?;
+                        }
                     }
                 }
             }
@@ -3114,7 +3155,7 @@ mod test {
 
         #[test]
         fn test_zircon_add_device_zbi_items_legacy_table_fallbacks() {
-            const TABLES: &[EfiConfigurationTable] = &[
+            const LEGACY_ONLY: &[EfiConfigurationTable] = &[
                 EfiConfigurationTable {
                     vendor_guid: ACPI_TABLE_GUID,
                     vendor_table: 0x1111_0000usize as *mut _,
@@ -3124,28 +3165,50 @@ mod test {
                     vendor_table: 0x3333_0000usize as *mut _,
                 },
             ];
+            const NULL_PRIMARY: &[EfiConfigurationTable] = &[
+                EfiConfigurationTable {
+                    vendor_guid: EFI_ACPI_20_TABLE_GUID,
+                    vendor_table: core::ptr::null_mut(),
+                },
+                EfiConfigurationTable {
+                    vendor_guid: ACPI_TABLE_GUID,
+                    vendor_table: 0x1111_0000usize as *mut _,
+                },
+                EfiConfigurationTable {
+                    vendor_guid: SMBIOS3_TABLE_GUID,
+                    vendor_table: core::ptr::null_mut(),
+                },
+                EfiConfigurationTable {
+                    vendor_guid: SMBIOS_TABLE_GUID,
+                    vendor_table: 0x3333_0000usize as *mut _,
+                },
+            ];
 
-            let mut mock_efi = MockEfi::new();
-            mock_efi.system_table.expect_as_ptr().returning(core::ptr::null::<EfiSystemTable>);
-            mock_efi.system_table.expect_configuration_table().returning(|| Some(TABLES));
-            let installed = mock_efi.install();
-            let mut ops = Ops::new(installed.entry(), &[], Some(Os::Fuchsia), 0);
+            for include_null_primary in [false, true] {
+                let mut mock_efi = MockEfi::new();
+                mock_efi.system_table.expect_as_ptr().returning(core::ptr::null::<EfiSystemTable>);
+                mock_efi.system_table.expect_configuration_table().returning(move || {
+                    Some(if include_null_primary { NULL_PRIMARY } else { LEGACY_ONLY })
+                });
+                let installed = mock_efi.install();
+                let mut ops = Ops::new(installed.entry(), &[], Some(Os::Fuchsia), 0);
 
-            let mut zbi_buf = [0u8; 512];
-            let mut container = ZbiContainer::new(&mut zbi_buf[..]).unwrap();
+                let mut zbi_buf = [0u8; 512];
+                let mut container = ZbiContainer::new(&mut zbi_buf[..]).unwrap();
 
-            ops.zircon_add_device_zbi_items(&mut container).unwrap();
+                ops.zircon_add_device_zbi_items(&mut container).unwrap();
 
-            let get_u64_item = |zbi_type: ZbiType| -> Option<u64> {
-                container
-                    .iter()
-                    .find(|item| item.header.type_ == zbi_type as u32)
-                    .map(|item| u64::from_le_bytes(item.payload.as_bytes().try_into().unwrap()))
-            };
+                let get_u64_item = |zbi_type: ZbiType| -> Option<u64> {
+                    container
+                        .iter()
+                        .find(|item| item.header.type_ == zbi_type as u32)
+                        .map(|item| u64::from_le_bytes(item.payload.as_bytes().try_into().unwrap()))
+                };
 
-            assert_eq!(get_u64_item(ZbiType::EfiSystemTable), None);
-            assert_eq!(get_u64_item(ZbiType::AcpiRsdp), Some(0x1111_0000));
-            assert_eq!(get_u64_item(ZbiType::Smbios), Some(0x3333_0000));
+                assert_eq!(get_u64_item(ZbiType::EfiSystemTable), None);
+                assert_eq!(get_u64_item(ZbiType::AcpiRsdp), Some(0x1111_0000));
+                assert_eq!(get_u64_item(ZbiType::Smbios), Some(0x3333_0000));
+            }
         }
 
         #[test]
@@ -3190,6 +3253,88 @@ mod test {
                 .map(|item| u64::from_le_bytes(item.payload.as_bytes().try_into().unwrap()))
                 .collect();
             assert_eq!(rsdp_items, vec![0x9999_0000]);
+        }
+
+        #[test]
+        fn test_zircon_add_device_zbi_items_serial_number() {
+            const TABLES: &[EfiConfigurationTable] = &[EfiConfigurationTable {
+                vendor_guid: SMBIOS3_TABLE_GUID,
+                vendor_table: 0x4444_0000usize as *mut _,
+            }];
+            let run = |has_tables: bool,
+                       serial: Option<&[u8]>,
+                       container: &mut ZbiContainer<&mut [u8]>| {
+                let mut mock_efi = MockEfi::new();
+                mock_efi.system_table.expect_as_ptr().returning(core::ptr::null::<EfiSystemTable>);
+                mock_efi
+                    .system_table
+                    .expect_configuration_table()
+                    .returning(move || has_tables.then_some(TABLES));
+                let installed = mock_efi.install();
+                let mut ops = Ops::new(installed.entry(), &[], Some(Os::Fuchsia), 0);
+                ops.test_serial = serial.map(|s| smbios::SmbiosSerial::from_raw(s).unwrap());
+                ops.zircon_add_device_zbi_items(container)
+            };
+            let serials = |container: &ZbiContainer<&mut [u8]>| -> Vec<Vec<u8>> {
+                container
+                    .iter()
+                    .filter(|item| item.header.type_ == ZbiType::SerialNumber as u32)
+                    .map(|item| item.payload.as_bytes().to_vec())
+                    .collect()
+            };
+
+            // Appends SerialNumber even when ZbiType::Smbios is already present.
+            let mut buf = [0u8; 512];
+            let mut container = ZbiContainer::new(&mut buf[..]).unwrap();
+            container
+                .create_entry_with_payload(
+                    ZbiType::Smbios,
+                    0,
+                    ZbiFlags::default(),
+                    0x8888_0000u64.as_bytes(),
+                )
+                .unwrap();
+            run(true, Some(b"EM-64F44C0DA"), &mut container).unwrap();
+            assert_eq!(serials(&container), vec![b"EM-64F44C0DA".to_vec()]);
+
+            // Does not duplicate when ZbiType::SerialNumber already exists.
+            run(true, Some(b"OTHER-SERIAL"), &mut container).unwrap();
+            assert_eq!(serials(&container), vec![b"EM-64F44C0DA".to_vec()]);
+
+            // Omits when no serial is extracted or when configuration_table() is None.
+            for (has_tables, serial) in [(true, None), (false, Some(b"EM-64F44C0DA".as_slice()))] {
+                let mut buf = [0u8; 512];
+                let mut container = ZbiContainer::new(&mut buf[..]).unwrap();
+                run(has_tables, serial, &mut container).unwrap();
+                assert_eq!(serials(&container), Vec::<Vec<u8>>::new());
+            }
+        }
+
+        #[test]
+        fn test_zircon_add_device_zbi_items_serial_append_error() {
+            const TABLES: &[EfiConfigurationTable] = &[EfiConfigurationTable {
+                vendor_guid: SMBIOS3_TABLE_GUID,
+                vendor_table: 0x4444_0000usize as *mut _,
+            }];
+            let mut mock_efi = MockEfi::new();
+            mock_efi.system_table.expect_as_ptr().returning(core::ptr::null::<EfiSystemTable>);
+            mock_efi.system_table.expect_configuration_table().returning(|| Some(TABLES));
+            let installed = mock_efi.install();
+            let mut ops = Ops::new(installed.entry(), &[], Some(Os::Fuchsia), 0);
+            ops.test_serial = smbios::SmbiosSerial::from_raw(b"EM-64F44C0DA");
+
+            // 72 bytes fits only ZBI header (32B) + Smbios item (40B); SerialNumber append fails.
+            let mut buf = [0u8; 72];
+            let mut container = ZbiContainer::new(&mut buf[..]).unwrap();
+            assert_eq!(
+                ops.zircon_add_device_zbi_items(&mut container),
+                Err(Error::Other(Some("Failed to append SERIAL_NUMBER ZBI item"))),
+            );
+            let smbios = container
+                .iter()
+                .find(|item| item.header.type_ == ZbiType::Smbios as u32)
+                .map(|item| u64::from_le_bytes(item.payload.as_bytes().try_into().unwrap()));
+            assert_eq!(smbios, Some(0x4444_0000));
         }
     }
 }

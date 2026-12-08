@@ -31,7 +31,6 @@ mod ops;
 // TODO(b/594848058): Remove temporary SMBIOS workaround once serial plumbing moves to
 // HandleLoadedOs().
 #[cfg(all(feature = "fuchsia", any(target_arch = "x86_64", test)))]
-#[cfg_attr(not(test), allow(dead_code))]
 mod smbios;
 #[macro_use]
 pub mod utils;

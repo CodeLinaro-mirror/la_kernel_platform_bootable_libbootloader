@@ -18,11 +18,21 @@
 //! TODO(b/594848058): Move `ZBI_TYPE_SERIAL_NUMBER` plumbing into `HandleLoadedOs()` and remove
 //! this temporary SMBIOS workaround.
 
+use core::ffi::c_void;
+use efi_types::{EfiConfigurationTable, EfiGuid};
 use static_assertions::const_assert_eq;
 use zerocopy::{
     byteorder::little_endian::{U16, U32, U64},
     FromBytes, Immutable, KnownLayout, Unaligned,
 };
+
+/// UEFI configuration table GUID for SMBIOS 3.0 (64-bit) Entry Point (UEFI Spec §4.6).
+pub(crate) const SMBIOS3_TABLE_GUID: EfiGuid =
+    EfiGuid::new(0xf2fd1544, 0x9794, 0x4a2c, [0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94]);
+
+/// UEFI configuration table GUID for SMBIOS 2.1 (32-bit) Entry Point (UEFI Spec §4.6).
+pub(crate) const SMBIOS_TABLE_GUID: EfiGuid =
+    EfiGuid::new(0xeb9d2d31, 0x2d88, 0x11d3, [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d]);
 
 /// Maximum length of `ZBI_TYPE_SERIAL_NUMBER` accepted by `fuchsia.sysinfo::SERIAL_NUMBER_LEN`.
 const MAX_SERIAL_LEN: usize = 32;
@@ -130,6 +140,12 @@ fn checksum(bytes: &[u8]) -> u8 {
 }
 
 /// Parses and validates a fixed-size (`0x18`-byte) SMBIOS 3.0 Entry Point (DSP0134 §5.2.2).
+///
+/// # Safety-usable invariant
+///
+/// Returns `Some(region)` only when `bytes[..0x18]` is a valid checksummed SMBIOS 3.0 entry point
+/// (`anchor == b"_SM3_"`, `length == 0x18`) whose `struct_table_phys` and `max_struct_size` are
+/// non-zero with a non-overflowing sum, matching `region.table_phys` and `region.table_len`.
 fn parse_entry_point_30(bytes: &[u8]) -> Option<TableRegion> {
     let ep_bytes = bytes.get(..size_of::<EntryPoint30>())?;
     let ep = EntryPoint30::ref_from_bytes(ep_bytes).ok()?;
@@ -149,6 +165,13 @@ fn parse_entry_point_30(bytes: &[u8]) -> Option<TableRegion> {
 
 /// Parses and validates a fixed-size (`0x1f`-byte, with `0x1e` errata) SMBIOS 2.1 Entry Point
 /// (DSP0134 §5.2.1).
+///
+/// # Safety-usable invariant
+///
+/// Returns `Some(region)` only when `bytes[..0x1f]` is a valid checksummed SMBIOS 2.1 entry point
+/// (`anchor == b"_SM_"`, `length` in `{0x1e, 0x1f}`, `ep_rev == 0`, valid `_DMI_` intermediate
+/// checksum) whose `struct_table_phys`, `struct_table_length`, and `struct_count` are non-zero
+/// with a non-overflowing 32-bit sum, matching `region`.
 fn parse_entry_point_21(bytes: &[u8]) -> Option<TableRegion> {
     let ep_bytes = bytes.get(..size_of::<EntryPoint21>())?;
     let ep = EntryPoint21::ref_from_bytes(ep_bytes).ok()?;
@@ -236,18 +259,125 @@ fn extract_serial_from_table(
     None
 }
 
+/// Dispatches matching non-null SMBIOS 3.0 (preferred) then 2.1 configuration-table entries.
+///
+/// # Safety-usable invariant
+///
+/// Invokes `try_entry(vendor_table, ep_len, parse_ep)` only for a non-null `vendor_table` from an
+/// entry in `config_tables` whose `vendor_guid` equals [`SMBIOS3_TABLE_GUID`] (passing
+/// `ep_len == 0x18` and `parse_entry_point_30`) or [`SMBIOS_TABLE_GUID`] (passing
+/// `ep_len == 0x1f` and `parse_entry_point_21`), without mutating `config_tables` or any
+/// pointed-to memory.
+fn extract_serial_with(
+    config_tables: &[EfiConfigurationTable],
+    mut try_entry: impl FnMut(
+        *const c_void,
+        usize,
+        fn(&[u8]) -> Option<TableRegion>,
+    ) -> Option<SmbiosSerial>,
+) -> Option<SmbiosSerial> {
+    const CANDIDATES: [(EfiGuid, usize, fn(&[u8]) -> Option<TableRegion>); 2] = [
+        (SMBIOS3_TABLE_GUID, size_of::<EntryPoint30>(), parse_entry_point_30),
+        (SMBIOS_TABLE_GUID, size_of::<EntryPoint21>(), parse_entry_point_21),
+    ];
+    for (guid, ep_len, parse_ep) in CANDIDATES {
+        let Some(table) = config_tables.iter().find(|t| t.vendor_guid == guid) else {
+            continue;
+        };
+        if table.vendor_table.is_null() {
+            continue;
+        }
+        if let Some(serial) = try_entry(table.vendor_table, ep_len, parse_ep) {
+            return Some(serial);
+        }
+    }
+    None
+}
+
+/// Extracts a validated SMBIOS Type 1 serial number from UEFI configuration tables.
+///
+/// Prefers [`SMBIOS3_TABLE_GUID`] (SMBIOS 3.0) and falls back to [`SMBIOS_TABLE_GUID`]
+/// (SMBIOS 2.1) if the 3.0 table is absent, null, invalid, or lacks a valid Type 1 serial.
+///
+/// TODO(b/594848058): Remove once `ZBI_TYPE_SERIAL_NUMBER` plumbing moves to `HandleLoadedOs()`.
+///
+/// # Safety
+///
+/// The caller must ensure that for every entry in `config_tables` whose `vendor_guid` is
+/// [`SMBIOS3_TABLE_GUID`] or [`SMBIOS_TABLE_GUID`] and whose `vendor_table` is non-null:
+/// * **Entry Point header:** `vendor_table` is valid for reads of the fixed SMBIOS Entry Point
+///   header (`0x18` consecutive initialized bytes for 3.0, `0x1f` for 2.1) within a single live
+///   allocation, and remains unmutated for the duration of this call.
+/// * **Structure Table:** If that header is a valid SMBIOS Entry Point (matching anchor, length,
+///   and checksum), the referenced Structure Table (`struct_table_phys`, spanning
+///   `max_struct_size` consecutive initialized bytes in 3.0 or `struct_table_length` in 2.1) is
+///   valid for reads within a single live allocation via `core::ptr::with_exposed_provenance`
+///   (e.g., UEFI `x86_64` 1:1 identity-mapped firmware memory or an exposed allocation), and
+///   remains unmutated for the duration of this call.
+pub(crate) unsafe fn extract_serial_from_config_tables(
+    config_tables: &[EfiConfigurationTable],
+) -> Option<SmbiosSerial> {
+    extract_serial_with(config_tables, |vendor_table, ep_len, parse_ep| {
+        let ep_ptr = vendor_table.cast::<u8>();
+        ep_ptr.addr().checked_add(ep_len)?;
+
+        // SAFETY: `slice::from_raw_parts(ep_ptr, ep_len)`:
+        // - Non-null, alignment, and bounds: `extract_serial_with`'s `# Safety-usable invariant`
+        //   passes a non-null `vendor_table` for a matching SMBIOS entry with `ep_len` in
+        //   `{0x18, 0x1f}` (`<= isize::MAX`), `align_of::<u8>() == 1`, and `checked_add` above
+        //   rules out address wraparound.
+        // - Validity, liveness, and immutability: the `# Safety` Entry Point header precondition
+        //   guarantees `ep_len` consecutive initialized readable bytes in a single live, unmutated
+        //   allocation for this call; `extract_serial_with` mutates nothing before invoking this
+        //   closure, and `ep_bytes` does not escape the call.
+        let ep_bytes = unsafe { core::slice::from_raw_parts(ep_ptr, ep_len) };
+
+        let region = parse_ep(ep_bytes)?;
+        let table_addr = usize::try_from(region.table_phys).ok()?;
+        let table_len = usize::try_from(region.table_len).ok()?;
+        if table_addr == 0
+            || table_len == 0
+            || table_len > isize::MAX as usize
+            || table_addr.checked_add(table_len).is_none()
+        {
+            return None;
+        }
+        let table_ptr = core::ptr::with_exposed_provenance::<u8>(table_addr);
+
+        // SAFETY: `slice::from_raw_parts(table_ptr, table_len)`:
+        // - Non-null, alignment, and bounds: local checks above ensure `table_addr != 0` (non-null
+        //   `table_ptr`), `table_len <= isize::MAX`, no wraparound (`checked_add`), and lossless
+        //   `usize::try_from` from `region`; `align_of::<u8>() == 1`.
+        // - Provenance, validity, liveness, and immutability: `extract_serial_with`'s
+        //   `# Safety-usable invariant` pairs the GUID with `parse_entry_point_30` or
+        //   `parse_entry_point_21`, whose `# Safety-usable invariant`s ensure `region` came from a
+        //   valid Entry Point header. The `# Safety` Structure Table precondition therefore
+        //   guarantees `table_ptr` (`with_exposed_provenance`) is valid for reads of `table_len`
+        //   consecutive initialized bytes in a single live, unmutated allocation for this call;
+        //   nothing mutates or deallocates it here, and `table_bytes` does not escape the call.
+        let table_bytes = unsafe { core::slice::from_raw_parts(table_ptr, table_len) };
+
+        extract_serial_from_table(table_bytes, region.struct_count)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_serial_from_table, parse_entry_point_21, parse_entry_point_30, SmbiosSerial,
-        TableRegion, MAX_SERIAL_LEN,
+        extract_serial_from_config_tables, extract_serial_from_table, extract_serial_with,
+        parse_entry_point_21, parse_entry_point_30, SmbiosSerial, TableRegion, MAX_SERIAL_LEN,
+        SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID,
     };
     use alloc::vec::Vec;
+    use efi_types::EfiConfigurationTable;
 
     fn region(table_phys: u64, table_len: u32, struct_count: Option<u16>) -> Option<TableRegion> {
         Some(TableRegion { table_phys, table_len, struct_count })
     }
 
+    /// # Safety-usable invariant
+    ///
+    /// Modifies only `bytes[checksum_offset]`; all other bytes in `bytes` remain unchanged.
     fn fix_checksum(bytes: &mut [u8], checksum_offset: usize) {
         bytes[checksum_offset] = 0;
         let sum = bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
@@ -271,6 +401,10 @@ mod tests {
         build_struct(1, &[0, 0, 0, serial_idx], strings)
     }
 
+    /// # Safety-usable invariant
+    ///
+    /// Returns a `0x18`-byte SMBIOS 3.0 entry point whose `max_struct_size` equals
+    /// `max_struct_size` and whose `struct_table_phys` equals `table_phys`.
     fn build_ep30(table_phys: u64, max_struct_size: u32) -> [u8; 0x18] {
         let mut ep = [0u8; 0x18];
         ep[0x00..0x05].copy_from_slice(b"_SM3_");
@@ -482,5 +616,102 @@ mod tests {
         rejected(&["!~", "SN:123", "A/B"]);
         rejected(&["ABC\x1f", "ABC\x7f", "To Be Filled By O.E.M.", "Default string"]);
         rejected(&["  <NuLl>  ", "None", "N/A", "DEFAULT", "unknown", "0", "  0000  "]);
+    }
+
+    #[test]
+    fn test_config_tables_fallback() {
+        const TAG_V30_VALID: usize = 1;
+        const TAG_V30_BAD_CKSUM: usize = 2;
+        const TAG_V30_PLACEHOLDER: usize = 3;
+        const TAG_V21_VALID: usize = 4;
+
+        let t30_valid = build_type1_struct(1, &[b"SERIAL-V30"]);
+        let t30_placeholder = build_type1_struct(1, &[b"Default string"]);
+        let t21_valid = build_type1_struct(1, &[b"SERIAL-V21"]);
+
+        let ep30_valid = build_ep30(0x1_0000_0000, t30_valid.len() as u32);
+        let mut ep30_bad = ep30_valid;
+        ep30_bad[0x05] ^= 1;
+        let ep30_placeholder = build_ep30(0x1_0000_0000, t30_placeholder.len() as u32);
+        let ep21_valid = build_ep21(0x000f_0000, t21_valid.len() as u16, 1);
+
+        let entry = |vendor_guid, tag| EfiConfigurationTable {
+            vendor_guid,
+            vendor_table: core::ptr::without_provenance_mut(tag),
+        };
+        let cases: &[(&[EfiConfigurationTable], Option<&[u8]>)] = &[
+            // 3.0 wins over 2.1 regardless of table order.
+            (
+                &[
+                    entry(SMBIOS_TABLE_GUID, TAG_V21_VALID),
+                    entry(SMBIOS3_TABLE_GUID, TAG_V30_VALID),
+                ],
+                Some(b"SERIAL-V30"),
+            ),
+            // 3.0 absent, null, corrupt checksum, or placeholder -> falls back to 2.1.
+            (&[entry(SMBIOS_TABLE_GUID, TAG_V21_VALID)], Some(b"SERIAL-V21")),
+            (
+                &[entry(SMBIOS3_TABLE_GUID, 0), entry(SMBIOS_TABLE_GUID, TAG_V21_VALID)],
+                Some(b"SERIAL-V21"),
+            ),
+            (
+                &[
+                    entry(SMBIOS3_TABLE_GUID, TAG_V30_BAD_CKSUM),
+                    entry(SMBIOS_TABLE_GUID, TAG_V21_VALID),
+                ],
+                Some(b"SERIAL-V21"),
+            ),
+            (
+                &[
+                    entry(SMBIOS3_TABLE_GUID, TAG_V30_PLACEHOLDER),
+                    entry(SMBIOS_TABLE_GUID, TAG_V21_VALID),
+                ],
+                Some(b"SERIAL-V21"),
+            ),
+            // Both absent -> None.
+            (&[], None),
+        ];
+
+        for &(tables, expected) in cases {
+            let res = extract_serial_with(tables, |ptr, ep_len, parse_ep| {
+                let (ep, table): (&[u8], &[u8]) = match ptr.addr() {
+                    TAG_V30_VALID => (&ep30_valid, &t30_valid),
+                    TAG_V30_BAD_CKSUM => (&ep30_bad, &t30_valid),
+                    TAG_V30_PLACEHOLDER => (&ep30_placeholder, &t30_placeholder),
+                    TAG_V21_VALID => (&ep21_valid, &t21_valid),
+                    _ => return None,
+                };
+                assert_eq!(ep_len, ep.len());
+                let region = parse_ep(ep)?;
+                extract_serial_from_table(table, region.struct_count)
+            });
+            assert_eq!(res.as_ref().map(SmbiosSerial::as_bytes), expected);
+        }
+    }
+
+    #[test]
+    fn test_extract_serial_from_config_tables_live_smbios3() {
+        let table = build_type1_struct(1, &[b"LIVE-V30-SERIAL"]);
+        let table_phys = u64::try_from(table.as_ptr().expose_provenance()).expect("usize fits u64");
+        let table_len = u32::try_from(table.len()).expect("test SMBIOS table too large");
+        let ep = build_ep30(table_phys, table_len);
+        let tables = [EfiConfigurationTable {
+            vendor_guid: SMBIOS3_TABLE_GUID,
+            vendor_table: ep.as_ptr().cast_mut().cast(),
+        }];
+
+        // SAFETY: Discharges `extract_serial_from_config_tables` for the sole `SMBIOS3_TABLE_GUID`
+        // entry in `tables`:
+        // - Entry Point header: `vendor_table` points to local `ep: [u8; 0x18]`, a single live
+        //   stack allocation of `0x18` initialized bytes, unmutated for this synchronous call.
+        // - Structure Table: `build_ep30`'s `# Safety-usable invariant` encodes `table_phys` and
+        //   `table_len` matching local `table: Vec<u8>`, a single live heap allocation of
+        //   `table.len()` initialized bytes whose provenance was exposed via `expose_provenance()`
+        //   and which remains live and unmutated until this synchronous call returns.
+        let serial = unsafe { extract_serial_from_config_tables(&tables) };
+        assert_eq!(
+            serial.as_ref().map(SmbiosSerial::as_bytes),
+            Some(b"LIVE-V30-SERIAL".as_slice())
+        );
     }
 }
