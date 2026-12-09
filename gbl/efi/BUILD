@@ -30,7 +30,12 @@ filegroup(
     name = "libgbl_efi_prod_files",
     srcs = glob(
         ["src/**/*.rs"],
-        exclude = ["src/fuchsia_boot.rs"],
+        exclude = [
+            "src/fuchsia_boot.rs",
+            # TODO(b/594848058): Remove temporary SMBIOS workaround once serial plumbing moves to
+            # HandleLoadedOs().
+            "src/smbios.rs",
+        ],
     ),
 )
 

@@ -28,6 +28,10 @@ mod efi_blocks;
 mod fuchsia_boot;
 mod net;
 mod ops;
+// TODO(b/594848058): Remove temporary SMBIOS workaround once serial plumbing moves to
+// HandleLoadedOs().
+#[cfg(all(feature = "fuchsia", any(target_arch = "x86_64", test)))]
+mod smbios;
 #[macro_use]
 pub mod utils;
 
