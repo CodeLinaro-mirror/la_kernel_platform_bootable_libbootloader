@@ -14,10 +14,12 @@
 
 //! This file provides APIs for loading, verifying and booting Fuchsia/Zircon.
 
-#[cfg(test)]
-use crate::slots::{Priority, Slot};
 use crate::{
-    gbl_avb::ops::GblAvbOps, gbl_println, ops::OneShotBootMode, GblOps, Result as GblResult,
+    gbl_avb::ops::GblAvbOps,
+    gbl_println,
+    ops::OneShotBootMode,
+    slots::{Priority, Slot},
+    GblOps, Result as GblResult,
 };
 pub use abr::{get_and_clear_one_shot_bootloader, get_boot_slot, Ops as AbrOps, SlotIndex};
 use bytes::buf::UninitSlice;
@@ -39,12 +41,10 @@ const ABR_PARTITION_ALIASES: &[&str] = &[DURABLE_BOOT_PARTITION, MISC_PARTITION]
 
 /// Normal bootable A/B slots in Fuchsia A/B/R (`'a'` and `'b'`), indexed `0` and `1`.
 /// Recovery slot `'r'` is an unconditional fallback and is not included in normal A/B slots.
-#[cfg(test)]
 pub(crate) const ABR_NORMAL_SLOTS: [SlotIndex; 2] = [SlotIndex::A, SlotIndex::B];
 
 /// Synthesized relative priorities for Fuchsia A/B/R slots, since `abr::SlotInfo` does not expose
 /// raw wire priority.
-#[cfg(test)]
 #[repr(u8)]
 enum AbrSlotPriority {
     /// Unbootable slots and recovery slot `'r'`, which carry no A/B boot priority.
@@ -55,7 +55,6 @@ enum AbrSlotPriority {
     Active = 2,
 }
 
-#[cfg(test)]
 impl From<AbrSlotPriority> for Priority {
     fn from(priority: AbrSlotPriority) -> Self {
         (priority as u8).into()
@@ -103,7 +102,6 @@ impl<'b, T: GblOps<'b> + ?Sized> AbrOps for GblAbrOps<'_, T> {
 /// Recovery slot [`SlotIndex::R`] has no A/B priority metadata and is only selected as a fallback
 /// when both A and B are unbootable, so it is assigned [`AbrSlotPriority::None`] (`0`) while
 /// retaining `Bootability::Successful(0)` from `abr::get_slot_info(SlotIndex::R)`.
-#[cfg(test)]
 fn abr_slot_info_to_slot(slot_index: SlotIndex, info: abr::SlotInfo) -> Slot {
     let priority =
         if slot_index == SlotIndex::R || matches!(info.state, abr::SlotState::Unbootable(_)) {
@@ -117,7 +115,6 @@ fn abr_slot_info_to_slot(slot_index: SlotIndex, info: abr::SlotInfo) -> Slot {
 }
 
 /// Reads Fuchsia A/B/R slot metadata for `slot` without modifying persistent storage.
-#[cfg(test)]
 pub(crate) fn abr_slot_info<'a>(
     ops: &mut (impl GblOps<'a> + ?Sized),
     slot: SlotIndex,
@@ -130,7 +127,6 @@ pub(crate) fn abr_slot_info<'a>(
 ///
 /// Mirrors `abr::get_boot_slot(..., false)` (ignoring `one_shot_recovery`), while propagating
 /// A/B/R metadata read errors instead of silently falling back to slot `r`.
-#[cfg(test)]
 pub(crate) fn abr_current_slot<'a>(ops: &mut (impl GblOps<'a> + ?Sized)) -> Result<Slot> {
     let mut abr_ops = GblAbrOps(ops);
     for slot_index in [SlotIndex::A, SlotIndex::B, SlotIndex::R] {

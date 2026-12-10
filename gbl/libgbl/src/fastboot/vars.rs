@@ -198,11 +198,28 @@ fn format_unlocked(
     yes_no_str(unlocked)
 }
 
-/// Iterates all slots in the order of slot index.
-pub(crate) fn slots_iter<'a>(
+/// Parses a single-character slot suffix argument from `args`.
+fn parse_slot_suffix<'t>(mut args: impl Iterator<Item = &'t str>) -> CommandResult<char> {
+    let suffix_str = args.next().ok_or("Missing slot suffix")?;
+    if suffix_str.chars().count() != 1 {
+        return Err("Slot suffix must be a single character".into());
+    }
+    Ok(suffix_str.chars().next().ok_or("Invalid slot")?)
+}
+
+/// Looks up a normal slot matching `suffix`, returning `Ok(None)` if no enumerated slot matches.
+fn find_normal_slot_info<'a>(
     gbl_ops: &mut impl GblOps<'a>,
-) -> Result<impl Iterator<Item = Result<Slot, Error>> + '_, Error> {
-    Ok((0..gbl_ops.get_slot_count()?).map(|idx| gbl_ops.get_slot_info(idx)))
+    suffix: char,
+) -> Result<Option<FastbootSlotInfo>, Error> {
+    for idx in 0..gbl_ops.get_slot_count()? {
+        if let Ok(slot_suffix) = gbl_ops.get_slot_suffix(idx)
+            && slot_suffix.as_char() == suffix
+        {
+            return Ok(Some(gbl_ops.get_slot_info(idx)?.into()));
+        }
+    }
+    Ok(None)
 }
 
 /// Returns the device slot count, or `Ok(None)` when device slotting is not supported
@@ -240,7 +257,7 @@ impl SlotSuffixMask {
         };
         let mut mask = 0u32;
         for idx in 0..count {
-            mask |= Self::bit(gbl_ops.get_slot_info(idx)?.suffix);
+            mask |= Self::bit(gbl_ops.get_slot_suffix(idx)?);
         }
         Ok(Some(Self(mask)))
     }
@@ -337,23 +354,38 @@ where
             | STREAM_SEGMENT_SIZE => {
                 Some(self.get_builtin_var(name_str, out).await?.ok_or(Error::InvalidInput)?)
             }
-            SLOT_COUNT => Some(format_slot_count(gbl_ops.get_slot_count()?, out)),
-            CURRENT_SLOT => Some(format_current_slot(gbl_ops.get_current_slot()?, out)),
-            SLOT_SUCCESSFUL => Some(snprintf!(
-                out,
-                "{}",
-                self.get_fastboot_slot_info(gbl_ops, args_str)?.successful
-            )),
-            SLOT_UNBOOTABLE => Some(snprintf!(
-                out,
-                "{}",
-                self.get_fastboot_slot_info(gbl_ops, args_str)?.unbootable
-            )),
-            SLOT_RETRY_COUNT => Some(snprintf!(
-                out,
-                "{}",
-                self.get_fastboot_slot_info(gbl_ops, args_str)?.retry_count
-            )),
+            SLOT_COUNT => Some(match probe_only {
+                true => "",
+                false => format_slot_count(gbl_ops.get_slot_count()?, out),
+            }),
+            CURRENT_SLOT => Some(match probe_only {
+                true => "",
+                false => format_current_slot(gbl_ops.get_current_slot()?, out),
+            }),
+            SLOT_SUCCESSFUL => Some(match probe_only {
+                true => "",
+                false => snprintf!(
+                    out,
+                    "{}",
+                    self.get_fastboot_slot_info_or_recovery(gbl_ops, args_str)?.successful
+                ),
+            }),
+            SLOT_UNBOOTABLE => Some(match probe_only {
+                true => "",
+                false => snprintf!(
+                    out,
+                    "{}",
+                    self.get_fastboot_slot_info_or_recovery(gbl_ops, args_str)?.unbootable
+                ),
+            }),
+            SLOT_RETRY_COUNT => Some(match probe_only {
+                true => "",
+                false => snprintf!(
+                    out,
+                    "{}",
+                    self.get_fastboot_slot_info(gbl_ops, args_str)?.retry_count
+                ),
+            }),
             HAS_SLOT => self.get_var_has_slot(gbl_ops, args_str, dynamic_parts, out).await?,
             // Reads `vbmeta`.
             FINGERPRINT => Some(match probe_only {
@@ -834,23 +866,32 @@ where
         Ok(snprintf!(out, "{}", format_unlocked(&status, lock_type)))
     }
 
-    /// "fastboot getvar slot-successful:<slot-suffix>"
-    /// "fastboot getvar slot-unbootable:<slot-suffix>"
-    /// "fastboot getvar slot-retry-count:<slot-suffix>"
+    /// "fastboot getvar slot-retry-count:<slot-suffix>" and slot validation.
     fn get_fastboot_slot_info<'t>(
         &self,
         gbl_ops: &mut impl GblOps<'a>,
-        mut args: impl Iterator<Item = &'t str> + Clone,
+        args: impl Iterator<Item = &'t str>,
     ) -> CommandResult<FastbootSlotInfo> {
-        let suffix_str = args.next().ok_or("Missing slot suffix")?;
-        if suffix_str.chars().count() != 1 {
-            return Err("Slot suffix must be a single character".into());
+        let suffix = parse_slot_suffix(args)?;
+        Ok(find_normal_slot_info(gbl_ops, suffix)?.ok_or("Invalid slot")?)
+    }
+
+    /// "fastboot getvar slot-successful:<slot-suffix>"
+    /// "fastboot getvar slot-unbootable:<slot-suffix>"
+    fn get_fastboot_slot_info_or_recovery<'t>(
+        &self,
+        gbl_ops: &mut impl GblOps<'a>,
+        args: impl Iterator<Item = &'t str>,
+    ) -> CommandResult<FastbootSlotInfo> {
+        let suffix = parse_slot_suffix(args)?;
+        if let Some(info) = find_normal_slot_info(gbl_ops, suffix)? {
+            return Ok(info);
         }
-        let suffix = suffix_str.chars().next().ok_or("Invalid slot")?;
-        let slot = slots_iter(gbl_ops)?
-            .find(|slot| slot.is_ok() && slot.unwrap().suffix.as_char() == suffix)
-            .ok_or("Invalid slot")??;
-        Ok(slot.into())
+        #[cfg(feature = "fuchsia")]
+        if let Some(slot) = crate::ops::fuchsia_recovery_slot(gbl_ops, suffix)? {
+            return Ok(slot.into());
+        }
+        Err("Invalid slot".into())
     }
 
     /// Builds a lookup table that tells us whether a partition has slot or not.

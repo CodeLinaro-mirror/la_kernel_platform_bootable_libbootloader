@@ -1019,15 +1019,15 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
         res
     }
 
-    fn get_slot_info(&mut self, slot: u8) -> Result<Slot> {
+    fn get_slot_info_raw(&mut self, slot: u8) -> Result<Slot> {
         self.open_boot_control_protocol()?.get_slot_info(slot)?.try_into()
     }
 
-    fn get_current_slot(&mut self) -> Result<Slot> {
+    fn get_current_slot_raw(&mut self) -> Result<Slot> {
         self.open_boot_control_protocol()?.get_current_slot()?.try_into()
     }
 
-    fn set_active_slot(&mut self, slot: u8) -> Result<()> {
+    fn set_active_slot_raw(&mut self, slot: u8) -> Result<()> {
         self.open_boot_control_protocol()?.set_active_slot(slot)
     }
 
@@ -1086,12 +1086,8 @@ impl<'a, 'b> GblOps<'b> for Ops<'a, 'b> {
         core::mem::take(&mut self.pause_fastboot) || cfg!(feature = "pause-boot-in-fastboot")
     }
 
-    fn get_slot_count(&mut self) -> Result<u8> {
-        match self.open_boot_control_protocol().and_then(|p| p.get_slot_count()) {
-            #[cfg(feature = "fuchsia")]
-            Err(Error::Unsupported) if self.expected_os_is_fuchsia()? => Ok(2),
-            v => v,
-        }
+    fn get_slot_count_raw(&mut self) -> Result<u8> {
+        self.open_boot_control_protocol()?.get_slot_count()
     }
 
     fn handle_loaded_os(
@@ -3051,19 +3047,6 @@ mod test {
     mod fuchsia {
         use super::*;
         use efi_types::{EfiConfigurationTable, EfiSystemTable};
-
-        #[test]
-        fn test_slot_count_fuchsia_abr_default() {
-            let mut mock_efi = MockEfi::new();
-            mock_efi
-                .boot_services
-                .expect_find_first_and_open::<GblBootControlProtocol>()
-                .returning(|| Err(Error::Unsupported));
-            let installed = mock_efi.install();
-            let mut ops = Ops::new(installed.entry(), &[], Some(Os::Fuchsia), 0);
-
-            assert_eq!(ops.get_slot_count(), Ok(2));
-        }
 
         #[test]
         fn test_zircon_add_device_zbi_items_uefi_tables() {
