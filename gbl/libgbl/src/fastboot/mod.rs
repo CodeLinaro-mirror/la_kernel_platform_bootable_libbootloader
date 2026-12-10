@@ -1018,7 +1018,7 @@ where
                         // Every device slot must exist.
                         let mut missing = None;
                         for idx in 0..slot_count {
-                            let slot = gbl_ops.get_slot_info(idx)?.suffix;
+                            let slot = gbl_ops.get_slot_suffix(idx)?;
                             match find_slotted(slot) {
                                 Ok(v) => res
                                     .try_push(v)
@@ -1041,7 +1041,7 @@ where
                             // tell "missing for this slot" apart from "does not exist at all".
                             Err(Error::PartitionNotFound) => {
                                 for idx in 0..slot_count {
-                                    let slot = gbl_ops.get_slot_info(idx)?.suffix;
+                                    let slot = gbl_ops.get_slot_suffix(idx)?;
                                     if slot != current && find_slotted(slot).is_ok() {
                                         return Err(Error::PartitionSlotMissing(current.as_char()));
                                     }
@@ -1657,30 +1657,16 @@ where
     ) -> CommandResult<()> {
         self.sync_tasks(gbl_ops, responder, "set_active").await;
 
-        #[cfg(feature = "fuchsia")]
-        if gbl_ops.expected_os_is_fuchsia()? {
-            // TODO(b/578053863): Prioritizes platform specific `set_active_slot`  if available.
-            return Ok(mark_slot_active(
-                &mut GblAbrOps(gbl_ops),
-                match suffix {
-                    'a' => SlotIndex::A,
-                    'b' => SlotIndex::B,
-                    _ => return Err("Invalid slot index for Fuchsia A/B/R".into()),
-                },
-            )?);
-        }
-
-        let mut target_slot = None;
-        for (idx, slot) in vars::slots_iter(gbl_ops)?.enumerate() {
-            if let Ok(slot) = slot
-                && slot.suffix.as_char() == suffix
+        let mut target_idx = None;
+        for idx in 0..gbl_ops.get_slot_count()? {
+            if let Ok(slot_suffix) = gbl_ops.get_slot_suffix(idx)
+                && slot_suffix.as_char() == suffix
             {
-                target_slot = Some((idx, slot));
+                target_idx = Some(idx);
                 break;
             }
         }
-        let (idx, target_slot) = target_slot.ok_or("Invalid slot")?;
-        let idx = u8::try_from(idx)?;
+        let idx = target_idx.ok_or("Invalid slot")?;
 
         // Switching slots is unsafe during `Merging` (when COW blocks are actively overwriting the
         // old slot's base extents in `super`), whereas `Snapshotted` has not modified the old slot
@@ -1729,6 +1715,7 @@ where
             if merging_slot_idx != Some(idx) {
                 return Err("Cannot change slots while a snapshot update is in progress".into());
             }
+            let target_slot = gbl_ops.get_slot_info(idx)?;
             if current_slot.map(|(cur_idx, _)| cur_idx) == Some(idx)
                 && matches!(target_slot.bootability, Bootability::Successful(_))
             {
@@ -7236,6 +7223,7 @@ pub(crate) mod test {
         let mut gbl_ops = FakeGblOps::new(&storage);
         gbl_ops.avb_device_status.is_unlocked = true;
         gbl_ops.os = Some(Os::Fuchsia);
+        gbl_ops.disable_boot_control(Error::Unsupported);
         let listener: SharedTestListener = Default::default();
         let (transports, tcp) = (&mut [&listener], &listener);
 
@@ -7304,29 +7292,328 @@ pub(crate) mod test {
     fn test_run_gbl_fastboot_set_active_fuchsia_abr_invalid_slot() {
         let mut storage = FakeGblOpsStorage::default();
         storage.add_raw_device(c"durable_boot", [0x00u8; KiB!(4)]);
-        let buffers = vec![Some(vec![0u8; KiB!(128)]); 2];
         let mut gbl_ops = FakeGblOps::new(&storage);
         gbl_ops.avb_device_status.is_unlocked = true;
         gbl_ops.os = Some(Os::Fuchsia);
-        let listener: SharedTestListener = Default::default();
-        let (transports, tcp) = (&mut [&listener], &listener);
+        gbl_ops.disable_boot_control(Error::Unsupported);
 
-        listener.add_transport_input(b"set_active:r");
-        listener.add_transport_input(b"continue");
-        block_on(run_gbl_fastboot_stack::<3>(
+        check_fastboot_command_pairs(
             &mut gbl_ops,
-            buffers,
-            transports,
-            Some(tcp),
-            Default::default(),
-        ));
-
-        assert_eq!(
-            listener.transport_out_queue(),
-            make_expected_transport_out(&[b"FAILInvalid slot index for Fuchsia A/B/R", b"OKAY",]),
-            "\nActual Transport output:\n{}",
-            listener.dump_transport_out_queue()
+            &[(b"set_active:r", b"FAILInvalid slot"), (b"continue", b"OKAY")],
         );
+    }
+
+    #[cfg(feature = "fuchsia")]
+    fn fuchsia_abr_test_storage(abr_part: Option<&CStr>) -> FakeGblOpsStorage {
+        let mut storage = FakeGblOpsStorage::default();
+        if let Some(abr_part) = abr_part {
+            storage.add_raw_device(abr_part, [0x00u8; KiB!(4)]);
+        }
+        storage.add_raw_device(c"zircon_a", [0x11u8; KiB!(4)]);
+        storage.add_raw_device(c"zircon_b", [0x22u8; KiB!(8)]);
+        storage.add_raw_device(c"zircon_r", [0x33u8; KiB!(12)]);
+        storage.add_raw_device(c"fvm", [0x00u8; KiB!(4)]);
+        storage
+    }
+
+    #[cfg(feature = "fuchsia")]
+    fn fuchsia_abr_test_ops<'a>(
+        storage: &'a FakeGblOpsStorage,
+        boot_control_err: Error,
+    ) -> FakeGblOps<'a, 'a> {
+        let mut gbl_ops = FakeGblOps::new(storage);
+        gbl_ops.os = Some(Os::Fuchsia);
+        gbl_ops.avb_device_status.is_unlocked = true;
+        gbl_ops.disable_boot_control(boot_control_err);
+        gbl_ops
+    }
+
+    #[cfg(feature = "fuchsia")]
+    fn fuchsia_abr_vendor_slot_vars() -> Vec<(Vec<CString>, CString)> {
+        vec![
+            custom_var_entry(&["slot-count"], "dont-care"),
+            custom_var_entry(&["current-slot"], "dont-care"),
+            custom_var_entry(&["slot-successful", "a"], "dont-care"),
+            custom_var_entry(&["slot-unbootable", "a"], "dont-care"),
+            custom_var_entry(&["slot-retry-count", "a"], "dont-care"),
+        ]
+    }
+
+    #[cfg(feature = "fuchsia")]
+    fn collect_getvar_all<'a>(gbl_ops: &mut impl GblOps<'a>) -> Vec<String> {
+        let dl_buffers = Shared::from(vec![Some(vec![0u8; KiB!(128)]); 1]);
+        let mut load_buffer = AlignedBuffer::new(MiB!(8), KERNEL_ALIGNMENT);
+        let tasks = vec![].into();
+        let parts = gbl_ops.disks();
+        let mut gbl_fb = GblFastboot::new(
+            gbl_ops,
+            parts,
+            Task::run,
+            &tasks,
+            &dl_buffers,
+            GblFbData { boot_buffer: load_buffer.as_mut().into(), ..Default::default() },
+        );
+        let mut logger = TestVarSender(vec![]);
+        block_on(gbl_fb.get_var_all(&mut logger)).unwrap();
+        logger.0
+    }
+
+    #[test]
+    #[cfg(feature = "fuchsia")]
+    fn test_run_gbl_fastboot_getvar_slots_fuchsia_abr_default_and_active() {
+        let storage = fuchsia_abr_test_storage(Some(c"durable_boot"));
+        let mut gbl_ops = fuchsia_abr_test_ops(&storage, Error::Unsupported);
+
+        // Default uninitialized metadata: A active with 7 tries, B inactive with 7 tries,
+        // R successful/bootable with no retry-count.
+        check_fastboot_command_pairs(
+            &mut gbl_ops,
+            &[
+                (b"getvar:slot-count", b"OKAY2"),
+                (b"getvar:current-slot", b"OKAYa"),
+                (b"getvar:slot-successful:a", b"OKAYno"),
+                (b"getvar:slot-unbootable:a", b"OKAYno"),
+                (b"getvar:slot-retry-count:a", b"OKAY7"),
+                (b"getvar:slot-successful:b", b"OKAYno"),
+                (b"getvar:slot-unbootable:b", b"OKAYno"),
+                (b"getvar:slot-retry-count:b", b"OKAY7"),
+                (b"getvar:slot-successful:r", b"OKAYyes"),
+                (b"getvar:slot-unbootable:r", b"OKAYno"),
+                (b"getvar:slot-retry-count:r", b"FAILInvalid slot"),
+                (b"getvar:slot-successful:c", b"FAILInvalid slot"),
+                (b"getvar:has-slot:zircon", b"OKAYyes"),
+                (b"getvar:has-slot:zircon_r", b"OKAYno"),
+                (b"getvar:has-slot:fvm", b"OKAYno"),
+                (b"set_active:b", b"OKAY"),
+                (b"getvar:current-slot", b"OKAYb"),
+                (b"continue", b"OKAY"),
+            ],
+        );
+
+        // Mark B successful and verify reflected state.
+        abr::mark_slot_successful(&mut GblAbrOps(&mut gbl_ops), SlotIndex::B, false).unwrap();
+        check_fastboot_command_pairs(
+            &mut gbl_ops,
+            &[
+                (b"getvar:current-slot", b"OKAYb"),
+                (b"getvar:slot-successful:b", b"OKAYyes"),
+                (b"getvar:slot-unbootable:b", b"OKAYno"),
+                (b"getvar:slot-retry-count:b", b"OKAY0"),
+                (b"continue", b"OKAY"),
+            ],
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fuchsia")]
+    fn test_run_gbl_fastboot_getvar_slots_fuchsia_abr_unbootable_fallback_to_r() {
+        let storage = fuchsia_abr_test_storage(Some(c"durable_boot"));
+        let mut gbl_ops = fuchsia_abr_test_ops(&storage, Error::Unsupported);
+
+        // Mark both A and B unbootable -> current-slot falls back to `r`.
+        mark_slot_unbootable(
+            &mut GblAbrOps(&mut gbl_ops),
+            SlotIndex::B,
+            UnbootableReason::NoMoreTries,
+        )
+        .unwrap();
+        mark_slot_unbootable(
+            &mut GblAbrOps(&mut gbl_ops),
+            SlotIndex::A,
+            UnbootableReason::VerificationFailure,
+        )
+        .unwrap();
+        check_fastboot_command_pairs(
+            &mut gbl_ops,
+            &[
+                (b"getvar:current-slot", b"OKAYr"),
+                (b"getvar:slot-unbootable:a", b"OKAYyes"),
+                (b"getvar:slot-retry-count:a", b"OKAY0"),
+                (b"getvar:slot-unbootable:b", b"OKAYyes"),
+                (b"getvar:slot-successful:r", b"OKAYyes"),
+                (b"getvar:slot-unbootable:r", b"OKAYno"),
+                (b"getvar:slot-retry-count:r", b"FAILInvalid slot"),
+                (b"continue", b"OKAY"),
+            ],
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fuchsia")]
+    fn test_run_gbl_fastboot_getvar_all_fuchsia_abr() {
+        let storage = fuchsia_abr_test_storage(Some(c"durable_boot"));
+        let mut gbl_ops = fuchsia_abr_test_ops(&storage, Error::Unsupported);
+        gbl_ops.custom_fastboot_vars = fuchsia_abr_vendor_slot_vars();
+        mark_slot_unbootable(
+            &mut GblAbrOps(&mut gbl_ops),
+            SlotIndex::B,
+            UnbootableReason::NoMoreTries,
+        )
+        .unwrap();
+        mark_slot_unbootable(
+            &mut GblAbrOps(&mut gbl_ops),
+            SlotIndex::A,
+            UnbootableReason::VerificationFailure,
+        )
+        .unwrap();
+
+        // Verify `getvar all` reports A/B slots, current-slot `r`, has-slot, and filters vendor
+        // duplicates without enumerating slot `r`.
+        let vars = collect_getvar_all(&mut gbl_ops);
+        for expected in [
+            "slot-count: 2",
+            "current-slot: r",
+            "slot-successful:a: no",
+            "slot-unbootable:a: yes",
+            "slot-retry-count:a: 0",
+            "slot-successful:b: no",
+            "slot-unbootable:b: yes",
+            "slot-retry-count:b: 0",
+            "has-slot:zircon: yes",
+            "has-slot:zircon_r: no",
+            "has-slot:fvm: no",
+        ] {
+            assert!(vars.iter().any(|v| v == expected), "missing `{expected}` in {vars:?}");
+        }
+        for forbidden in [
+            "slot-successful:r: yes",
+            "slot-unbootable:r: no",
+            "slot-retry-count:r: 0",
+            "slot-count: dont-care",
+            "current-slot: dont-care",
+            "slot-successful:a: dont-care",
+            "slot-unbootable:a: dont-care",
+            "slot-retry-count:a: dont-care",
+        ] {
+            assert!(!vars.iter().any(|v| v == forbidden), "unexpected `{forbidden}` in {vars:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fuchsia")]
+    fn test_run_gbl_fastboot_fuchsia_abr_partition_resolution() {
+        // Use legacy `misc` alias for A/B/R metadata.
+        let storage = fuchsia_abr_test_storage(Some(c"misc"));
+        let mut gbl_ops = fuchsia_abr_test_ops(&storage, Error::NotFound);
+
+        // Resolve unslotted `zircon` via active ABR slot (`a` -> `b` -> `r`) and `_ab` to A+B only.
+        check_fastboot_command_pairs(
+            &mut gbl_ops,
+            &[
+                (b"getvar:partition-size:zircon", b"OKAY0x1000"),
+                (b"set_active:b", b"OKAY"),
+                (b"getvar:partition-size:zircon", b"OKAY0x2000"),
+                (b"erase:zircon_ab", b"OKAY"),
+                (b"continue", b"OKAY"),
+            ],
+        );
+        // The mock storage device erases data by flipping bits (`0x11 -> 0xee`, `0x22 -> 0xdd`).
+        assert!(storage[1]
+            .partition_io(None)
+            .unwrap()
+            .dev()
+            .io()
+            .storage()
+            .iter()
+            .all(|&b| b == !0x11u8));
+        assert!(storage[2]
+            .partition_io(None)
+            .unwrap()
+            .dev()
+            .io()
+            .storage()
+            .iter()
+            .all(|&b| b == !0x22u8));
+        assert!(storage[3]
+            .partition_io(None)
+            .unwrap()
+            .dev()
+            .io()
+            .storage()
+            .iter()
+            .all(|&b| b == 0x33));
+
+        mark_slot_unbootable(&mut GblAbrOps(&mut gbl_ops), SlotIndex::A, UnbootableReason::None)
+            .unwrap();
+        mark_slot_unbootable(&mut GblAbrOps(&mut gbl_ops), SlotIndex::B, UnbootableReason::None)
+            .unwrap();
+        check_fastboot_command_pairs(
+            &mut gbl_ops,
+            &[(b"getvar:partition-size:zircon", b"OKAY0x3000"), (b"continue", b"OKAY")],
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fuchsia")]
+    fn test_run_gbl_fastboot_fuchsia_abr_missing_metadata() {
+        // Without `durable_boot` or `misc`, static slot-count / has-slot / invalid-slot rejection
+        // still succeed without disk I/O, while metadata-dependent queries propagate `AbrError`.
+        let storage = fuchsia_abr_test_storage(None);
+        let mut gbl_ops = fuchsia_abr_test_ops(&storage, Error::Unsupported);
+        gbl_ops.custom_fastboot_vars = fuchsia_abr_vendor_slot_vars();
+        gbl_ops.custom_fastboot_vars.push(custom_var_entry(&["vendor-var"], "kept"));
+        let expected_abr_err =
+            format!("FAIL{}", Error::AbrError("Failed to find A/B/R metadata partition".into()));
+        check_fastboot_command_pairs(
+            &mut gbl_ops,
+            &[
+                (b"getvar:slot-count", b"OKAY2"),
+                (b"getvar:has-slot:zircon", b"OKAYyes"),
+                (b"getvar:slot-successful:c", b"FAILInvalid slot"),
+                (b"getvar:current-slot", expected_abr_err.as_bytes()),
+                (b"getvar:slot-successful:a", expected_abr_err.as_bytes()),
+                (b"continue", b"OKAY"),
+            ],
+        );
+
+        // Verify `getvar all` probe_only filtering drops vendor duplicates of all slot variables
+        // without performing ABR disk I/O, while preserving non-reserved vendor variables.
+        let vars = collect_getvar_all(&mut gbl_ops);
+        for expected in ["slot-count: 2", "has-slot:zircon: yes", "vendor-var: kept"] {
+            assert!(vars.iter().any(|v| v == expected), "missing `{expected}` in {vars:?}");
+        }
+        for forbidden in [
+            "slot-count: dont-care",
+            "current-slot: dont-care",
+            "slot-successful:a: dont-care",
+            "slot-unbootable:a: dont-care",
+            "slot-retry-count:a: dont-care",
+        ] {
+            assert!(!vars.iter().any(|v| v == forbidden), "unexpected `{forbidden}` in {vars:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fuchsia")]
+    fn test_run_gbl_fastboot_fuchsia_boot_control_protocol_precedence() {
+        // Present `durable_boot` with default A/B/R metadata (slot `a` active, 7 tries) alongside
+        // a Boot Control protocol reporting slot `b` active and successful.
+        let storage = fuchsia_abr_test_storage(Some(c"durable_boot"));
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        gbl_ops.os = Some(Os::Fuchsia);
+        gbl_ops.avb_device_status.is_unlocked = true;
+        gbl_ops.slot_infos = vec![Ok(slot('a')), Ok(slot_successful('b'))];
+        gbl_ops.current_slot = Some(Ok(1));
+
+        check_fastboot_command_pairs(
+            &mut gbl_ops,
+            &[
+                (b"getvar:slot-count", b"OKAY2"),
+                (b"getvar:current-slot", b"OKAYb"),
+                (b"getvar:slot-successful:b", b"OKAYyes"),
+                (b"getvar:slot-successful:r", b"FAILInvalid slot"),
+                (b"getvar:partition-size:zircon", b"OKAY0x2000"),
+                (b"set_active:a", b"OKAY"),
+                (b"getvar:current-slot", b"OKAYa"),
+                (b"getvar:partition-size:zircon", b"OKAY0x1000"),
+                (b"continue", b"OKAY"),
+            ],
+        );
+
+        // `durable_boot` must remain untouched when Boot Control protocol handled `set_active`.
+        let mut raw = [0u8; ABR_DATA_SIZE];
+        gbl_ops.read_from_partition_sync("durable_boot", 0, &mut raw[..]).unwrap();
+        assert_eq!(raw, [0u8; ABR_DATA_SIZE]);
     }
 
     #[test]
@@ -9687,6 +9974,15 @@ pub(crate) mod test {
             listener.dump_transport_out_queue()
         );
         res
+    }
+
+    #[cfg(feature = "fuchsia")]
+    fn check_fastboot_command_pairs<'a>(
+        gbl_ops: &mut impl GblOps<'a>,
+        pairs: &[(&[u8], &[u8])],
+    ) -> GblFastbootResult {
+        let (commands, expected): (Vec<&[u8]>, Vec<&[u8]>) = pairs.iter().copied().unzip();
+        check_fastboot_commands(gbl_ops, &commands, &expected)
     }
 
     #[test]

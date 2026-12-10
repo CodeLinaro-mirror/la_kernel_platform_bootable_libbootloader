@@ -600,25 +600,103 @@ pub trait GblOps<'a> {
     /// Gets the partition type.
     fn fastboot_get_partition_type(&mut self, part: &str) -> Result<FastbootPartitionType, Error>;
 
-    /// Returns the slot count.
-    fn get_slot_count(&mut self) -> Result<u8, Error>;
+    /// Returns the raw platform-provided slot count (e.g. from `GBL_EFI_BOOT_CONTROL_PROTOCOL`).
+    ///
+    /// Most callers should use [`Self::get_slot_count`] instead, which applies OS-specific
+    /// fallbacks (such as Fuchsia A/B/R when the platform boot control protocol is unavailable).
+    fn get_slot_count_raw(&mut self) -> Result<u8, Error>;
 
-    /// Get the slot info for provided index.
+    /// Returns the slot count, falling back to Fuchsia A/B/R when the platform boot control
+    /// backend is unavailable (`Error::NotFound` or `Error::Unsupported`).
+    fn get_slot_count(&mut self) -> Result<u8, Error> {
+        match self.get_slot_count_raw() {
+            #[cfg(feature = "fuchsia")]
+            Err(Error::NotFound | Error::Unsupported) if self.expected_os_is_fuchsia()? => {
+                Ok(u8::try_from(crate::fuchsia_boot::ABR_NORMAL_SLOTS.len())?)
+            }
+            v => v,
+        }
+    }
+
+    /// Returns the suffix of slot `slot` without requiring A/B/R disk I/O when using the Fuchsia
+    /// A/B/R fallback.
+    fn get_slot_suffix(&mut self, slot: u8) -> Result<slots::Suffix, Error> {
+        match self.get_slot_info_raw(slot).map(|info| info.suffix) {
+            #[cfg(feature = "fuchsia")]
+            Err(Error::NotFound | Error::Unsupported) if self.expected_os_is_fuchsia()? => {
+                Ok(abr_normal_slot(slot)?.into())
+            }
+            v => v,
+        }
+    }
+
+    /// Returns the raw platform-provided slot info for provided index.
+    ///
+    /// Most callers should use [`Self::get_slot_info`] instead.
     ///
     /// # Args
     ///
     /// * `slot`: The numeric index of the slot.
-    fn get_slot_info(&mut self, slot: u8) -> Result<Slot, Error>;
+    fn get_slot_info_raw(&mut self, slot: u8) -> Result<Slot, Error>;
 
-    /// Gets the current boot slot.
-    fn get_current_slot(&mut self) -> Result<Slot, Error>;
-
-    /// Sets the active slot for the next A/B decision.
+    /// Gets the slot info for provided index, falling back to Fuchsia A/B/R when the platform
+    /// boot control backend is unavailable (`Error::NotFound` or `Error::Unsupported`).
     ///
     /// # Args
     ///
     /// * `slot`: The numeric index of the slot.
-    fn set_active_slot(&mut self, _slot: u8) -> Result<(), Error>;
+    fn get_slot_info(&mut self, slot: u8) -> Result<Slot, Error> {
+        match self.get_slot_info_raw(slot) {
+            #[cfg(feature = "fuchsia")]
+            Err(Error::NotFound | Error::Unsupported) if self.expected_os_is_fuchsia()? => {
+                crate::fuchsia_boot::abr_slot_info(self, abr_normal_slot(slot)?)
+            }
+            v => v,
+        }
+    }
+
+    /// Returns the raw platform-provided current boot slot.
+    ///
+    /// Most callers should use [`Self::get_current_slot`] instead.
+    fn get_current_slot_raw(&mut self) -> Result<Slot, Error>;
+
+    /// Gets the current boot slot, falling back to Fuchsia A/B/R when the platform boot control
+    /// backend is unavailable (`Error::NotFound` or `Error::Unsupported`).
+    fn get_current_slot(&mut self) -> Result<Slot, Error> {
+        match self.get_current_slot_raw() {
+            #[cfg(feature = "fuchsia")]
+            Err(Error::NotFound | Error::Unsupported) if self.expected_os_is_fuchsia()? => {
+                crate::fuchsia_boot::abr_current_slot(self)
+            }
+            v => v,
+        }
+    }
+
+    /// Sets the active slot via the platform-provided backend.
+    ///
+    /// Most callers should use [`Self::set_active_slot`] instead.
+    ///
+    /// # Args
+    ///
+    /// * `slot`: The numeric index of the slot.
+    fn set_active_slot_raw(&mut self, _slot: u8) -> Result<(), Error>;
+
+    /// Sets the active slot for the next A/B decision, falling back to Fuchsia A/B/R when the
+    /// platform boot control backend is unavailable (`Error::NotFound` or `Error::Unsupported`).
+    ///
+    /// # Args
+    ///
+    /// * `slot`: The numeric index of the slot.
+    fn set_active_slot(&mut self, slot: u8) -> Result<(), Error> {
+        match self.set_active_slot_raw(slot) {
+            #[cfg(feature = "fuchsia")]
+            Err(Error::NotFound | Error::Unsupported) if self.expected_os_is_fuchsia()? => {
+                let slot_index = abr_normal_slot(slot)?;
+                Ok(abr::mark_slot_active(&mut crate::fuchsia_boot::GblAbrOps(self), slot_index)?)
+            }
+            v => v,
+        }
+    }
 
     /// Gets the one-shot boot mode.
     fn get_one_shot_boot_mode(&mut self) -> Result<Option<OneShotBootMode>, Error>;
@@ -711,6 +789,29 @@ pub trait GblOps<'a> {
 
     /// Returns firmware version metrics.
     fn get_firmware_version_metrics(&self) -> FirmwareVersionMetrics;
+}
+
+/// Maps a 0-based normal A/B slot index (`0 => A`, `1 => B`) to [`SlotIndex`].
+#[cfg(feature = "fuchsia")]
+fn abr_normal_slot(slot: u8) -> Result<SlotIndex, Error> {
+    crate::fuchsia_boot::ABR_NORMAL_SLOTS.get(usize::from(slot)).copied().ok_or(Error::InvalidInput)
+}
+
+/// Returns metadata for the Fuchsia A/B/R recovery slot `'r'` when `suffix` is `'r'`, the target
+/// OS is Fuchsia, and the platform boot control backend is unavailable (`Error::NotFound` or
+/// `Error::Unsupported`), or `Ok(None)` otherwise.
+#[cfg(feature = "fuchsia")]
+pub(crate) fn fuchsia_recovery_slot<'a>(
+    ops: &mut (impl GblOps<'a> + ?Sized),
+    suffix: char,
+) -> Result<Option<Slot>, Error> {
+    if matches!(SlotIndex::try_from(suffix), Ok(SlotIndex::R))
+        && ops.expected_os_is_fuchsia()?
+        && matches!(ops.get_slot_count_raw(), Err(Error::NotFound | Error::Unsupported))
+    {
+        return Ok(Some(crate::fuchsia_boot::abr_slot_info(ops, SlotIndex::R)?));
+    }
+    Ok(None)
 }
 
 /// Prints the stack usage at the callsite.
@@ -996,22 +1097,20 @@ impl<'r, 'a: 'r, T: GblOps<'a>> GblOps<'a> for RambootOps<'r, T> {
         self.ops.avf_read_secretkeeper_public_key(buffer)
     }
 
-    fn get_slot_count(&mut self) -> Result<u8, Error> {
-        // Ramboot is not suppose to call this interface.
-        unreachable!()
+    fn get_slot_count_raw(&mut self) -> Result<u8, Error> {
+        self.ops.get_slot_count_raw()
     }
 
-    fn get_slot_info(&mut self, slot: u8) -> Result<Slot, Error> {
-        self.ops.get_slot_info(slot)
+    fn get_slot_info_raw(&mut self, slot: u8) -> Result<Slot, Error> {
+        self.ops.get_slot_info_raw(slot)
     }
 
-    fn get_current_slot(&mut self) -> Result<Slot, Error> {
-        // Ramboot is slotless
-        Err(Error::Unsupported)
+    fn get_current_slot_raw(&mut self) -> Result<Slot, Error> {
+        self.ops.get_current_slot_raw()
     }
 
-    fn set_active_slot(&mut self, _: u8) -> Result<(), Error> {
-        // Ramboot is not suppose to call this interface.
+    fn set_active_slot_raw(&mut self, _: u8) -> Result<(), Error> {
+        // Ramboot is not supposed to modify active slot state.
         unreachable!()
     }
 
@@ -1564,6 +1663,15 @@ pub(crate) mod test {
             res
         }
 
+        /// Configures the fake boot control backend to return `err` (e.g. `Error::Unsupported`
+        /// or `Error::NotFound`) for slot operations.
+        #[cfg(feature = "fuchsia")]
+        pub fn disable_boot_control(&mut self, err: Error) {
+            self.slot_count = Some(Err(err));
+            self.current_slot = Some(Err(err));
+            self.slot_infos.clear();
+        }
+
         /// Flips a range of bytes on the given partition.
         #[cfg(feature = "fuchsia")]
         pub fn flip_partition_bytes(&mut self, name: &str, off: u64, sz: usize) {
@@ -2042,22 +2150,25 @@ pub(crate) mod test {
             Ok(self.partition_type.get(part).copied().unwrap_or_default())
         }
 
-        fn get_slot_count(&mut self) -> Result<u8, Error> {
+        fn get_slot_count_raw(&mut self) -> Result<u8, Error> {
             self.slot_count.unwrap()
         }
 
-        fn get_slot_info(&mut self, idx: u8) -> Result<Slot, Error> {
-            self.slot_infos[idx as usize]
+        fn get_slot_info_raw(&mut self, idx: u8) -> Result<Slot, Error> {
+            self.slot_infos.get(idx as usize).copied().unwrap_or(match self.slot_count {
+                Some(Err(e)) => Err(e),
+                _ => Err(Error::InvalidInput),
+            })
         }
 
-        fn get_current_slot(&mut self) -> Result<Slot, Error> {
-            self.get_slot_info(self.current_slot.unwrap()?)
+        fn get_current_slot_raw(&mut self) -> Result<Slot, Error> {
+            self.get_slot_info_raw(self.current_slot.unwrap()?)
         }
 
-        fn set_active_slot(&mut self, slot: u8) -> Result<(), Error> {
+        fn set_active_slot_raw(&mut self, slot: u8) -> Result<(), Error> {
             // Set slot metadata to default.
             let idx = slot as usize;
-            let suffix = self.slot_infos[idx]?.suffix;
+            let suffix = self.get_slot_info_raw(slot)?.suffix;
             self.slot_infos[idx] = Ok(Slot { suffix, ..Default::default() });
             self.current_slot = Some(Ok(slot));
             Ok(())
@@ -2314,19 +2425,19 @@ pub(crate) mod test {
             Err(Error::Unsupported)
         }
 
-        fn get_slot_count(&mut self) -> Result<u8, Error> {
+        fn get_slot_count_raw(&mut self) -> Result<u8, Error> {
             Err(Error::Unsupported)
         }
 
-        fn get_slot_info(&mut self, _: u8) -> Result<Slot, Error> {
+        fn get_slot_info_raw(&mut self, _: u8) -> Result<Slot, Error> {
             Err(Error::Unsupported)
         }
 
-        fn get_current_slot(&mut self) -> Result<Slot, Error> {
+        fn get_current_slot_raw(&mut self) -> Result<Slot, Error> {
             Err(Error::Unsupported)
         }
 
-        fn set_active_slot(&mut self, _: u8) -> Result<(), Error> {
+        fn set_active_slot_raw(&mut self, _: u8) -> Result<(), Error> {
             Err(Error::Unsupported)
         }
 
@@ -2548,5 +2659,66 @@ pub(crate) mod test {
             gbl_ops.avb_read_partition_attributes().unwrap().collect::<Vec<_>>(),
             vec![modified_userdata_attributes, default_metadata_attributes()]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "fuchsia")]
+    fn fuchsia_slots_protocol_first_and_abr_fallback() {
+        let mut storage = FakeGblOpsStorage::default();
+        storage.add_raw_device(c"durable_boot", vec![0u8; 4096]);
+        let mut gbl_ops = FakeGblOps::new(&storage);
+        gbl_ops.os = Some(Os::Fuchsia);
+
+        // When boot control protocol is present, it takes precedence over A/B/R.
+        gbl_ops.slot_infos = vec![
+            Ok(Slot { suffix: slots::Suffix::from_char('x').unwrap(), ..Default::default() }),
+            Ok(Slot { suffix: slots::Suffix::from_char('y').unwrap(), ..Default::default() }),
+        ];
+        gbl_ops.current_slot = Some(Ok(1));
+        assert_eq!(gbl_ops.get_slot_count(), Ok(2));
+        assert_eq!(gbl_ops.get_slot_suffix(0), Ok(slots::Suffix::from_char('x').unwrap()));
+        assert_eq!(gbl_ops.get_current_slot().unwrap().suffix.as_char(), 'y');
+        assert_eq!(fuchsia_recovery_slot(&mut gbl_ops, 'r'), Ok(None));
+        gbl_ops.set_active_slot(0).unwrap();
+        assert_eq!(gbl_ops.get_current_slot().unwrap().suffix.as_char(), 'x');
+
+        // Partial override: a single unsupported method falls back to A/B/R independently.
+        gbl_ops.current_slot = Some(Err(Error::Unsupported));
+        assert_eq!(gbl_ops.get_slot_count(), Ok(2));
+        assert_eq!(gbl_ops.get_slot_suffix(0), Ok(slots::Suffix::from_char('x').unwrap()));
+        assert_eq!(gbl_ops.get_current_slot().unwrap().suffix.as_char(), 'a');
+
+        // Explicit `Ok(0)` from boot control protocol means slotless (must not fall back to ABR).
+        gbl_ops.slot_count = Some(Ok(0));
+        gbl_ops.slot_infos.clear();
+        assert_eq!(gbl_ops.get_slot_count(), Ok(0));
+        assert_eq!(gbl_ops.get_slot_suffix(0), Err(Error::InvalidInput));
+        assert_eq!(gbl_ops.get_slot_info(0), Err(Error::InvalidInput));
+        assert_eq!(fuchsia_recovery_slot(&mut gbl_ops, 'r'), Ok(None));
+
+        // When boot control protocol is absent or unsupported, fall back to A/B/R.
+        for err in [Error::NotFound, Error::Unsupported] {
+            gbl_ops.disable_boot_control(err);
+            assert_eq!(gbl_ops.get_slot_count(), Ok(2));
+            assert_eq!(gbl_ops.get_slot_suffix(0), Ok(slots::Suffix::from_char('a').unwrap()));
+            assert_eq!(gbl_ops.get_slot_suffix(1), Ok(slots::Suffix::from_char('b').unwrap()));
+            assert_eq!(gbl_ops.get_slot_suffix(2), Err(Error::InvalidInput));
+            assert_eq!(gbl_ops.get_current_slot().unwrap().suffix.as_char(), 'a');
+            assert_eq!(
+                fuchsia_recovery_slot(&mut gbl_ops, 'r').unwrap().unwrap().suffix.as_char(),
+                'r'
+            );
+            assert_eq!(fuchsia_recovery_slot(&mut gbl_ops, 'c'), Ok(None));
+        }
+        gbl_ops.set_active_slot(1).unwrap();
+        assert_eq!(gbl_ops.get_current_slot().unwrap().suffix.as_char(), 'b');
+
+        // `RambootOps` delegates read-only `*_raw` slot methods without panicking on default
+        // wrappers such as `get_slot_suffix`.
+        let mut ramboot_ops = RambootOps { ops: &mut gbl_ops, ram_partitions: &[] };
+        assert_eq!(ramboot_ops.get_slot_count(), Ok(2));
+        assert_eq!(ramboot_ops.get_slot_suffix(0), Ok(slots::Suffix::from_char('a').unwrap()));
+        assert_eq!(ramboot_ops.get_slot_info(1).unwrap().suffix.as_char(), 'b');
+        assert_eq!(ramboot_ops.get_current_slot().unwrap().suffix.as_char(), 'b');
     }
 }
