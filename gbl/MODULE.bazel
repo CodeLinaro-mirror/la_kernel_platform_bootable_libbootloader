@@ -826,6 +826,9 @@ gbl_rust_crate_repository(
         "std",
     ],
     path = "external/rust/android-crates-io/crates/serde_json",
+    rustc_env = {
+        "OUT_DIR": "../out",
+    },
     rustc_flags = [
         "--cfg",
         "fast_arithmetic=\\\"64\\\"",
