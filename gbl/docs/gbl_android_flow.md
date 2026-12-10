@@ -26,5 +26,6 @@ GBL boots Android in the following stages.
      derived from the vendor DICE handover and a VM reference device tree
      containing the Secretkeeper public key) via `GBL_EFI_AVF_PROTOCOL`.
 4. **Kernel Handoff**: GBL calls
-   `GBL_EFI_BOOT_CONTROL_PROTOCOL.HandleLoadedOs()` when implemented, then exits
-   UEFI Boot Services and jumps to the kernel entry point.
+   `GBL_EFI_BOOT_CONTROL_PROTOCOL.HandleLoadedOs()` when implemented. Firmware
+   may use this API to customize boot behavior; otherwise GBL exits UEFI Boot
+   Services and jumps to the kernel entry point.
